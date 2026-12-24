@@ -46,7 +46,7 @@ def zero_kid_key(content_keys: dict[Any, Any], own_kids: Iterable[Any]) -> str |
 
 
 def track_key_args(content_keys: dict[Any, Any], track_kids: Mapping[int, Any] | None) -> list[str]:
-    """Build the mp4decrypt --key arguments by track ID for each track whose own KID has a content key."""
+    """Build the CENC --key arguments by track ID for each track whose own KID has a content key."""
     keys = {_hex(kid): _hex(key) for kid, key in content_keys.items()}
     key_args: list[str] = []
     for track_id, kid in (track_kids or {}).items():
@@ -55,10 +55,10 @@ def track_key_args(content_keys: dict[Any, Any], track_kids: Mapping[int, Any] |
     return key_args
 
 
-def mp4decrypt_key_args(
+def cenc_key_args(
     content_keys: dict[Any, Any], own_kids: Iterable[Any], track_kids: Mapping[int, Any] | None = None
 ) -> list[str]:
-    """Build the mp4decrypt --key arguments: every content key, the zero-KID fallback and the ``track_kids`` keys."""
+    """Build the CENC --key arguments: every content key, the zero-KID fallback and the ``track_kids`` keys."""
     key_args: list[str] = []
     for kid, key in content_keys.items():
         key_args.extend(["--key", f"{_hex(kid)}:{_hex(key)}"])
@@ -75,6 +75,12 @@ def shaka_keys(content_keys: dict[Any, Any], own_kids: Iterable[Any]) -> str:
     if fallback:
         entries.append(f"label={len(entries)}:key_id={ZERO_KID}:key={fallback}")
     return ",".join(entries)
+
+
+def shaka_keys_for(drm: Any) -> str:
+    """Build the shaka-packager --keys value for any CENC DRM, Widevine, PlayReady or ClearKeyCENC."""
+    own_kids = drm.own_kids() if hasattr(drm, "own_kids") else []
+    return shaka_keys(drm.content_keys, own_kids)
 
 
 def shaka_noise(line: str) -> bool:

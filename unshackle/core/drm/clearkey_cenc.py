@@ -12,7 +12,7 @@ from requests import Session
 
 from unshackle.core.config import config
 from unshackle.core.drm import key_args as drm_key_args
-from unshackle.core.drm.decrypters import decrypt_cenc, mp4decrypt, shaka_decrypt
+from unshackle.core.drm.decrypters import decrypt_cenc, shaka_decrypt
 from unshackle.core.remote_protocol import APIErrorCode
 from unshackle.core.utilities import log_event
 from unshackle.core.utils import run_proxy
@@ -32,7 +32,7 @@ class ClearKeyCENC:
 
     Distinct from the HLS AES-128 `ClearKey` class: a license server gives the keys
     here as a JWK Set keyed by KID, and the media is standard CENC
-    (decrypted with shaka-packager/mp4decrypt KID:KEY pairs, same as Widevine).
+    (decrypted with shaka-packager KID:KEY pairs, same as Widevine).
     """
 
     urn = "urn:uuid:e2719d58-a985-b3c9-781a-b030af78d30e"
@@ -173,18 +173,20 @@ class ClearKeyCENC:
         decrypt_cenc(self, path, "ClearKeyCENC")
 
     def mp4decrypt_key_args(self, track_kids: dict[int, UUID] | None = None) -> list[str]:
-        """Build the mp4decrypt --key arguments for every content key, and by track ID for each ``track_kids`` KID."""
+        """Build the CENC --key arguments for every content key, and by track ID for each ``track_kids`` KID."""
         key_args = []
         for kid, key in self.content_keys.items():
             key_args.extend(["--key", f"{kid.hex}:{key}"])
         return key_args + drm_key_args.track_key_args(self.content_keys, track_kids)
 
     def decrypt_with_mp4decrypt(self, path: Path) -> None:
-        """Decrypt with mp4decrypt."""
+        """Decrypt with mp4decrypt (Bento4), the fallback decrypter behind shaka-packager."""
+        from unshackle.core.drm.decrypters import mp4decrypt
+
         mp4decrypt(path, self.mp4decrypt_key_args)
 
     def decrypt_with_shaka_packager(self, path: Path) -> None:
-        """Decrypt with shaka-packager."""
+        """Decrypt with shaka-packager, the primary decrypter."""
         keys = ",".join(
             f"label={i}:key_id={kid.hex}:key={key.lower()}" for i, (kid, key) in enumerate(self.content_keys.items())
         )

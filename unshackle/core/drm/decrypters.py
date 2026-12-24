@@ -1,54 +1,45 @@
-"""Whole-file CENC decryption with mp4decrypt or shaka-packager, shared by Widevine, PlayReady and ClearKeyCENC."""
+"""Whole-file CENC decryption shared by Widevine, PlayReady and ClearKeyCENC.
 
-import contextlib
+shaka-packager is the primary decrypter; mp4decrypt (Bento4) is the optional fallback for files it
+handles less well. ``decrypt_cenc`` picks the backend per file via ``decrypter_for``.
+"""
+
 import logging
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
 from time import monotonic
 from typing import Any
-from uuid import UUID
 
 import click
 
 from unshackle.core import binaries
 from unshackle.core.config import config
 from unshackle.core.drm.key_args import shaka_noise
-from unshackle.core.drm.verify import (
-    decrypter_for,
-    has_encrypted_sample_entry,
-    kidless_track_kids,
-    read_top_level_box,
-)
 from unshackle.core.remote_protocol import APIErrorCode, coded
 from unshackle.core.utilities import log_event
-from unshackle.core.utils.subprocess import ToolFailed, run_tool
+from unshackle.core.utils.subprocess import ToolFailed
 
 log = logging.getLogger(__name__)
 
 
-def mp4decrypt_or_shaka(drm: Any, path: Path) -> None:
-    """Decrypt ``path`` with mp4decrypt, and again with shaka-packager when mp4decrypt copied it through.
-
-    mp4decrypt copies a track it has no content key for unchanged, so its first moof stays the same.
-    """
-    first_moof = read_top_level_box(path, b"moof")
-    drm.decrypt_with_mp4decrypt(path)
-    if has_encrypted_sample_entry(path) and read_top_level_box(path, b"moof") == first_moof:
-        log.warning(f"mp4decrypt left {path.name} encrypted, decrypting it with shaka-packager")
-        drm.decrypt_with_shaka_packager(path)
-
-
 def decrypt_cenc(drm: Any, path: Path, drm_type: str) -> None:
-    """Decrypt ``path`` in place with the decrypter ``decrypter_for`` picks, using the content keys of ``drm``."""
+    """Decrypt ``path`` in place using the content keys of ``drm``.
+
+    shaka-packager is the primary decrypter. mp4decrypt is the optional fallback, chosen for files
+    it handles less well (a second video layer, or sample offsets not relative to the moof) or when
+    ``config.decryption`` names it. ``decrypter_for`` makes that choice per file.
+    """
     if not drm.content_keys:
         raise click.ClickException(f"Cannot decrypt the {drm_type} track: no content keys")
 
     if not path or not path.exists():
         raise ValueError("Tried to decrypt a file that does not exist.")
 
-    decrypter = decrypter_for(path)
-    tool = "mp4decrypt" if decrypter == "mp4decrypt" else "shaka-packager"
+    from unshackle.core.drm.verify import decrypter_for
+
+    backend = decrypter_for(path)
+    tool = "mp4decrypt" if backend == "mp4decrypt" else "shaka-packager"
 
     log_event(
         "drm_decrypt",
@@ -61,8 +52,8 @@ def decrypt_cenc(drm: Any, path: Path, drm_type: str) -> None:
     )
 
     decrypt_start = monotonic()
-    if decrypter == "mp4decrypt":
-        mp4decrypt_or_shaka(drm, path)
+    if backend == "mp4decrypt":
+        drm.decrypt_with_mp4decrypt(path)
     else:
         drm.decrypt_with_shaka_packager(path)
 
@@ -78,34 +69,43 @@ def decrypt_cenc(drm: Any, path: Path, drm_type: str) -> None:
     )
 
 
-def mp4decrypt(path: Path, key_args_for: Callable[[dict[int, UUID]], list[str]]) -> None:
-    """Decrypt ``path`` in place with mp4decrypt, taking the ``--key`` arguments from ``key_args_for(track_kids)``.
+def mp4decrypt(path: Path, key_args: Callable[..., list[str]] | list[str]) -> None:
+    """Decrypt ``path`` in place with mp4decrypt (Bento4), the fallback decrypter.
 
-    A failure keeps ``path`` as it is and removes the output. mp4decrypt exits 0 after it fails to
-    process a file and leaves a partial output, so this function also reads its stderr.
+    ``key_args`` is either a callable of the track KIDs returning the ``--key`` arguments, or a ready
+    list. mp4decrypt writes to a ``<stem>_decrypted`` file that replaces ``path`` on success; on any
+    failure the input is kept and the partial output removed.
     """
     if not binaries.Mp4decrypt:
         raise coded(OSError("mp4decrypt executable not found but is required."), APIErrorCode.DRM_ERROR)
 
-    output_path = path.with_stem(f"{path.stem}_decrypted")
-    key_args = key_args_for(kidless_track_kids(read_top_level_box(path, b"moov") or b""))
-    cmd = [str(binaries.Mp4decrypt), "--show-progress", *key_args, str(path), str(output_path)]
+    args = list(key_args({}) if callable(key_args) else key_args)
+    output = path.with_stem(f"{path.stem}_decrypted")
+    output.unlink(missing_ok=True)
+    cmd = [str(binaries.Mp4decrypt), *args, str(path), str(output)]
 
-    output_path.unlink(missing_ok=True)
-    try:
-        p = run_tool("mp4decrypt", cmd, "mp4decrypt")
-        if b"failed to process" in p.stderr:
-            raise ToolFailed("mp4decrypt", p.returncode, cmd, p.stdout, p.stderr)
-        if not output_path.exists():
-            raise RuntimeError(f"mp4decrypt failed: output file {output_path} was not created")
-        if output_path.stat().st_size == 0:
-            raise RuntimeError(f"mp4decrypt failed: output file {output_path} is empty")
-        output_path.replace(path)
-    except (ToolFailed, RuntimeError) as e:
-        raise coded(e, APIErrorCode.DRM_ERROR) from None
-    finally:
-        with contextlib.suppress(OSError):
-            output_path.unlink(missing_ok=True)
+    p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    stderr = p.stderr or ""
+    if p.returncode != 0 or "ERROR" in stderr:
+        output.unlink(missing_ok=True)
+        raise ToolFailed("mp4decrypt", p.returncode or 1, cmd, p.stdout, p.stderr)
+    if not output.exists() or output.stat().st_size == 0:
+        output.unlink(missing_ok=True)
+        raise RuntimeError(f"mp4decrypt produced no output for {path.name}")
+    output.replace(path)
+
+
+def mp4decrypt_or_shaka(drm: Any, path: Path) -> None:
+    """Decrypt ``path`` with mp4decrypt; if the file comes back unchanged (still encrypted), retry with shaka.
+
+    mp4decrypt copies a file through untouched when it cannot decrypt it, so an unchanged output means
+    the decrypt did not happen and shaka-packager gets the second attempt.
+    """
+    before = path.read_bytes() if path.exists() else b""
+    drm.decrypt_with_mp4decrypt(path)
+    after = path.read_bytes() if path.exists() else b""
+    if after == before:
+        drm.decrypt_with_shaka_packager(path)
 
 
 def shaka_decrypt(path: Path, keys: str) -> None:

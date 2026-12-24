@@ -19,7 +19,7 @@ from pywidevine.pssh import PSSH as WV_PSSH
 from unshackle.core.config import config
 from unshackle.core.constants import AnyTrack
 from unshackle.core.drm import key_args as drm_key_args
-from unshackle.core.drm.decrypters import decrypt_cenc, mp4decrypt, shaka_decrypt
+from unshackle.core.drm.decrypters import decrypt_cenc, shaka_decrypt
 from unshackle.core.drm.verify import PIFF_TENC, TENC, has_encrypted_entry, walk
 from unshackle.core.session import AnySession
 from unshackle.core.utilities import get_boxes
@@ -289,13 +289,15 @@ class CencDrm:
         decrypt_cenc(self, path, self.NAME)
 
     def mp4decrypt_key_args(self, track_kids: dict[int, UUID] | None = None) -> list[str]:
-        """Build the mp4decrypt --key arguments for every content key, the zero-KID and the track ID fallbacks."""
-        return drm_key_args.mp4decrypt_key_args(self.content_keys, self.own_kids(), track_kids)
+        """Build the CENC --key arguments for every content key, the zero-KID and the track ID fallbacks."""
+        return drm_key_args.cenc_key_args(self.content_keys, self.own_kids(), track_kids)
 
     def decrypt_with_mp4decrypt(self, path: Path) -> None:
-        """Decrypt with mp4decrypt."""
+        """Decrypt with mp4decrypt (Bento4), the fallback decrypter behind shaka-packager."""
+        from unshackle.core.drm.decrypters import mp4decrypt
+
         mp4decrypt(path, self.mp4decrypt_key_args)
 
     def decrypt_with_shaka_packager(self, path: Path) -> None:
-        """Decrypt with shaka-packager."""
+        """Decrypt with shaka-packager, the primary decrypter."""
         shaka_decrypt(path, drm_key_args.shaka_keys(self.content_keys, self.own_kids()))

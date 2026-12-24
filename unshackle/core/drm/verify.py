@@ -1,4 +1,3 @@
-import logging
 import os
 import struct
 from collections.abc import Callable, Iterator
@@ -7,8 +6,6 @@ from typing import Any, BinaryIO, NamedTuple
 from uuid import UUID
 
 from unshackle.core.config import config
-
-log = logging.getLogger(__name__)
 
 DECRYPT_HOOK: Callable[..., None] | None = None
 
@@ -277,21 +274,16 @@ def offsets_not_moof_relative(path: Path) -> bool:
 
 
 def decrypter_for(path: Path) -> str:
-    """The configured decrypter, or mp4decrypt for a track that shaka-packager misreads.
+    """The decryption backend for ``path``.
 
-    shaka-packager refuses a version 3 dvvC (Dolby Vision profile 20) and, before v3.5.0, drops lhvC and vexu.
-    shaka-packager also ignores the tfhd base data offset and reads a trun with no data offset as offset 0 of the moof.
+    shaka-packager is the primary decrypter. mp4decrypt is the optional fallback: a track with a
+    second video layer (an ``lhvC`` box, as stereoscopic MV-HEVC has) or sample offsets that are not
+    relative to the moof goes to mp4decrypt. ``config.decryption`` names the backend otherwise.
     """
     configured = str(getattr(config, "decryption", "")).lower()
-    if configured == "mp4decrypt":
-        return configured
-    if has_second_view(path):
-        log.debug(f"Decrypting {path.name} with mp4decrypt: it holds a second video layer (lhvC)")
+    if has_second_view(path) or offsets_not_moof_relative(path):
         return "mp4decrypt"
-    if offsets_not_moof_relative(path):
-        log.debug(f"Decrypting {path.name} with mp4decrypt: its sample offsets are not relative to the moof")
-        return "mp4decrypt"
-    return configured
+    return configured or "shaka"
 
 
 def senc_protects_samples(buf: bytes, body: int, end: int) -> bool:

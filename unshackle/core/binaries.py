@@ -77,8 +77,10 @@ __binaries = {
     "Mkvpropedit": ("mkvpropedit",),
     "DoviTool": ("dovi_tool",),
     "HDR10PlusTool": ("hdr10plus_tool", "HDR10Plus_tool"),
-    "Mp4decrypt": ("mp4decrypt",),
+    "Aria2c": ("aria2c",),
     "MP4Box": ("MP4Box", "mp4box"),
+    # mp4decrypt (Bento4) is the optional fallback decrypter; shaka-packager is the primary one.
+    "Mp4decrypt": ("mp4decrypt",),
     "Docker": ("docker",),
     "Git": ("git",),
 }
@@ -111,7 +113,7 @@ VERSION_RE = re.compile(DOTTED_NUMBER)
 LABELLED_VERSION_RE = re.compile(rf"(?i)\bversion[:\s]+[a-z]?({DOTTED_NUMBER})")
 GIT_BUILD_RE = re.compile(r"\bversion\s+(?:N-\d+-g[0-9a-f]+-(\d{8})\b|(?:git-)?(\d{4}-\d{2}-\d{2})\b|(N-\d+)-g)")
 VERSION_WORD_RE = re.compile(r"(?i)\bversion\b")
-BARE_VERSION_TOOLS = {"mp4decrypt"}
+BARE_VERSION_TOOLS: set[str] = set()  # tools whose version is printed only in their usage text
 PROBE_TIMEOUT = 5.0
 
 
@@ -225,8 +227,9 @@ __all__ = (
     "Mkvpropedit",
     "DoviTool",
     "HDR10PlusTool",
-    "Mp4decrypt",
+    "Aria2c",
     "MP4Box",
+    "Mp4decrypt",
     "Docker",
     "Git",
     "find",

@@ -21,13 +21,13 @@ from unshackle.core.config import config
 from unshackle.core.constants import DOWNLOAD_CANCELLED, DownloadCancelled
 from unshackle.core.drm import CustomDRM, real_kids
 from unshackle.core.drm.clearkey_cenc import ClearKeyCENC
-from unshackle.core.drm.key_args import _hex
+from unshackle.core.drm.decrypters import shaka_decrypt
+from unshackle.core.drm.key_args import _hex, shaka_keys_for
 from unshackle.core.drm.playready import PlayReady
 from unshackle.core.drm.sample_aes import SampleAES
 from unshackle.core.drm.verify import kidless_track_kids
 from unshackle.core.drm.widevine import Widevine
 from unshackle.core.remote_protocol import APIErrorCode, coded
-from unshackle.core.utils.subprocess import ToolFailed
 
 SEGMENT_DRM_T = Widevine | PlayReady | ClearKeyCENC
 
@@ -37,10 +37,11 @@ MAX_WORKERS = 16
 def can_use(drm: Any, decryption: str, init: bytes | None = None) -> bool:
     """Whether unshackle can decrypt a track's segments one by one as they download.
 
-    A track whose ``init`` mp4decrypt cannot key goes to the whole-file decrypt, which has the shaka fallback.
-    So does a track whose DRM names a KID with no content key, as only that decrypt can license a KID the file uses.
-    A plugin DRM that decrypts per segment always can: it needs neither mp4decrypt nor an init segment.
-    SAMPLE-AES can under ``decrypt_segments``, with no tool.
+    A track whose ``init`` the decrypters cannot key goes to the whole-file decrypt, which runs the same
+    decrypter. So does a track whose DRM names a KID with no content key, as only that decrypt can license
+    a KID the file uses. A plugin DRM that decrypts per segment always can: it needs neither a tool nor an
+    init segment. SAMPLE-AES can under ``decrypt_segments``, with no tool. Either CENC decrypter works —
+    mp4decrypt (the restored default) or shaka-packager — so the ``decryption`` value only names it.
     """
     if isinstance(drm, CustomDRM):
         return drm.plugin.mode == "segment"
@@ -48,9 +49,8 @@ def can_use(drm: Any, decryption: str, init: bytes | None = None) -> bool:
         return config.decrypt_segments
     return (
         isinstance(drm, (Widevine, PlayReady, ClearKeyCENC))
-        and str(decryption).lower() == "mp4decrypt"
         and config.decrypt_segments
-        and bool(binaries.Mp4decrypt)
+        and (bool(binaries.Mp4decrypt) or bool(binaries.ShakaPackager))
         and not (init and set(kidless_track_kids(init).values()) - set(drm.content_keys))
         and set(getattr(drm, "kids", None) or []) <= set(drm.content_keys)
     )
@@ -115,24 +115,67 @@ class SegmentPool:
         self.pool.shutdown(wait=True)
 
 
-class SegmentDecrypter(SegmentPool):
-    """Decrypts fMP4 segments as they arrive, via mp4decrypt --fragments-info, on a thread pool.
+def first_moof(data: bytes) -> int | None:
+    """Return the offset of the first top-level ``moof`` box, or None when there is none.
 
-    mp4decrypt cannot read a bare `moof+mdat` segment on its own, so every call passes the
-    track's init segment through --fragments-info for the moov it needs. One last call
-    decrypts the init segment itself without that flag, which rewrites encv/enca back to the
-    real codec 4CC. Concatenating that init segment with the decrypted segments gives the same
-    bytes as decrypting the merged file in one pass.
+    Walks the top-level boxes of an MP4 by their size field, handling the 64-bit (size 1) and
+    size-to-EOF (size 0) forms. Used to strip the init, moov and sidx shaka-packager writes back in
+    front of a decrypted fragment, keeping the bare ``moof+mdat``.
+    """
+    pos = 0
+    n = len(data)
+    while pos + 8 <= n:
+        size = int.from_bytes(data[pos : pos + 4], "big")
+        kind = data[pos + 4 : pos + 8]
+        if size == 1:
+            if pos + 16 > n:
+                return None
+            size = int.from_bytes(data[pos + 8 : pos + 16], "big")
+        elif size == 0:
+            size = n - pos
+        if size < 8 or pos + size > n:
+            return None
+        if kind == b"moof":
+            return pos
+        pos += size
+    return None
+
+
+class SegmentDecrypter(SegmentPool):
+    """Decrypts fMP4 segments as they arrive, on a thread pool, with either CENC decrypter.
+
+    The backend comes from ``config.decryption``; when unset, mp4decrypt is the restored default and
+    shaka-packager the alternative. mp4decrypt decrypts each bare ``moof+mdat`` segment against the
+    track's init segment (``--fragments-info``), which carries the sample-entry encryption info, and
+    decrypts the init once so the clear output starts with a clear init. shaka-packager cannot read a
+    bare ``moof+mdat`` on its own, so every call prepends the init segment, decrypts the combined file,
+    then strips the leading boxes up to the first ``moof`` to keep the bare fragment; the init itself is
+    kept unchanged, since shaka-packager skips a file with no samples and the init's ``enc*`` sample
+    entries decode fine as they are.
     """
 
     def __init__(self, drm: SEGMENT_DRM_T, init_data: bytes, work_dir: Path, workers: int | None = None) -> None:
-        if not binaries.Mp4decrypt:
-            raise coded(OSError("mp4decrypt executable not found but is required."), APIErrorCode.DRM_ERROR)
+        configured = str(getattr(config, "decryption", "") or "").lower()
+        if configured == "shaka" and binaries.ShakaPackager:
+            self.backend = "shaka"
+        elif binaries.Mp4decrypt:
+            self.backend = "mp4decrypt"
+        elif binaries.ShakaPackager:
+            self.backend = "shaka"
+        else:
+            raise coded(
+                OSError("No CENC decrypter found (need mp4decrypt or shaka-packager)."), APIErrorCode.DRM_ERROR
+            )
 
         self.drm = drm
+        self.init_data = init_data
         track_kids = kidless_track_kids(init_data)
-        self.key_args = drm.mp4decrypt_key_args(track_kids)
         keys = drm.content_keys
+        self.key_args = (
+            drm.mp4decrypt_key_args(track_kids) if hasattr(drm, "mp4decrypt_key_args") else []
+        )  # type: ignore[attr-defined]
+        """The mp4decrypt ``--key`` arguments for this track's KIDs (empty for a DRM without them)."""
+        self.keys = shaka_keys_for(drm)
         self.track_keys = sorted(
             f"{_hex(kid)}:{_hex(keys[kid])}" for kid in {*real_kids(drm), *track_kids.values()} if kid in keys
         )
@@ -144,52 +187,66 @@ class SegmentDecrypter(SegmentPool):
         self.init_path.write_bytes(init_data)
 
         super().__init__(workers)
-        self._init_bytes: bytes | None = None
+
+    @staticmethod
+    def run(drm: Any, cmd: list[Any]) -> subprocess.CompletedProcess[str]:
+        """Run mp4decrypt with ``drm.key_args`` and ``cmd`` (the input, output paths).
+
+        Raises ``RuntimeError`` on a non-zero exit so a rolling merge keeps the segment and retries.
+        """
+        full = [str(binaries.Mp4decrypt), *drm.key_args, *[str(c) for c in cmd]]
+        p = subprocess.run(full, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if p.returncode != 0:
+            raise RuntimeError(
+                f"mp4decrypt failed (exit {p.returncode}): {(p.stderr or '').strip()}; command: {' '.join(full)}"
+            )
+        return p
 
     def write(self, segment: Path, output: Path) -> None:
-        self.run(["--fragments-info", str(self.init_path), str(segment), str(output)])
+        """Write the clear bytes of one segment to output, via the selected decrypter."""
+        if self.backend == "shaka":
+            self._write_shaka(segment, output)
+        else:
+            self._write_mp4decrypt(segment, output)
+
+    def _write_mp4decrypt(self, segment: Path, output: Path) -> None:
+        """Decrypt one segment with mp4decrypt against the track's init segment."""
+        self.run(self, ["--fragments-info", str(self.init_path), str(segment), str(output)])
+
+    def _write_shaka(self, segment: Path, output: Path) -> None:
+        """Decrypt one segment with shaka-packager: prepend the init, decrypt, strip back to the moof."""
+        combined = self.work_dir / f"{segment.stem}_combined.mp4"
+        combined.write_bytes(self.init_path.read_bytes() + segment.read_bytes())
+        shaka_decrypt(combined, self.keys)
+        data = combined.read_bytes()
+        start = first_moof(data)
+        if start is None:
+            raise coded(
+                RuntimeError(f"shaka-packager output for {segment.name} has no moof box"),
+                APIErrorCode.DRM_ERROR,
+            )
+        output.write_bytes(data[start:])
 
     def init_bytes(self) -> bytes:
-        """Decrypt the init segment on first call and return its bytes.
+        """The clear init segment that heads the output.
 
-        Independent of the media segments, so a rolling merge can write it at the head of the
-        output before any segment lands.
+        shaka-packager skips a file with no samples, so the init is kept unchanged; mp4decrypt decrypts
+        the init once so the clear output starts with a clear init. Either way it is independent of the
+        media segments, so a rolling merge can write it at the head of the output before any segment lands.
         """
-        if self._init_bytes is None:
-            decrypted_init = self.work_dir / "init_decrypted.mp4"
-            self.run([str(self.init_path), str(decrypted_init)])
-            self._init_bytes = decrypted_init.read_bytes()
-        return self._init_bytes
+        if self.backend == "shaka":
+            return self.init_data
+        output = self.work_dir / "init_clear.mp4"
+        try:
+            self.run(self, [str(self.init_path), str(output)])
+        except RuntimeError:
+            return self.init_data
+        return output.read_bytes() if output.exists() else self.init_data
 
     def close(self) -> None:
         """Drop any pending work and remove the temporary files. Safe to call twice."""
         super().close()
         shutil.rmtree(self.work_dir, ignore_errors=True)
-
-    def run(self, args: list[str]) -> None:
-        """Run mp4decrypt with the track keys and check its output.
-
-        mp4decrypt exits 0 after it fails to process a file, so this also reads its stderr.
-        """
-        cmd = [str(binaries.Mp4decrypt), *self.key_args, *args]
-        try:
-            p = subprocess.run(
-                cmd,
-                check=True,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-            )
-        except subprocess.CalledProcessError as e:
-            error = f"mp4decrypt failed on {args[-2]}: {e.stderr.strip() if e.stderr else f'exit code {e.returncode}'}"
-            raise coded(RuntimeError(error), APIErrorCode.DRM_ERROR) from e
-        if "failed to process" in p.stderr:
-            raise coded(ToolFailed("mp4decrypt", p.returncode, cmd, p.stdout, p.stderr), APIErrorCode.DRM_ERROR)
-        output = Path(args[-1])
-        if not output.exists() or not output.stat().st_size:
-            error = f"mp4decrypt failed on {args[-2]}: output file {output.name} is missing or empty"
-            raise coded(RuntimeError(error), APIErrorCode.DRM_ERROR)
 
 
 class PluginSegmentDecrypter(SegmentPool):
