@@ -1,8 +1,9 @@
 """The CDM catalogue: what a device name in config is, and how to build it.
 
-A device is a ``remote_cdm`` entry, a local .prd or .wvd file, or a file of a DRM plugin (found by the
-plugin's device suffix in the device folders, then in the plugin's own devices). :func:`find_device` reads its DRM system from config without loading it,
-and :func:`load_cdm` builds it. Which name a service uses is the caller's choice (see ``choice.py``).
+A device is a ``remote_cdm`` entry, a file registered with :func:`register_device`, a local .prd or .wvd file, or a
+file of a DRM plugin (found by the plugin's device suffix in the device folders, then in the plugin's own devices).
+:func:`find_device` reads its DRM system from config without loading it, and :func:`load_cdm` builds it. Which name a
+service uses is the caller's choice (see ``choice.py``).
 """
 
 from __future__ import annotations
@@ -16,6 +17,18 @@ if TYPE_CHECKING:
     from importlib.resources.abc import Traversable
 
 log = logging.getLogger("cdm")
+
+EXTRA_DEVICES: dict[str, Path] = {}
+"""Device files registered by name from outside the wvds/prds folders, for callers that carry their own path."""
+
+
+def register_device(name: str, path: Path | str) -> None:
+    """Register a CDM device file under ``name``, so ``find_device`` finds it outside the device folders.
+
+    A registered name is read after the ``remote_cdm`` entries and before the device folders, so it wins over a
+    same-named ``.prd``/``.wvd`` file in the folders. Registering the same name twice replaces the earlier path.
+    """
+    EXTRA_DEVICES[name] = Path(path)
 
 
 def system_of(device_type: Any, device_name: Any = None) -> str:
@@ -46,7 +59,8 @@ class Device:
 
 
 def find_device(name: str, app_config: Any = None) -> Device | None:
-    """The device ``name`` names in ``remote_cdm``, the device folders or a plugin's own devices; None when there is none.
+    """The device ``name`` names in ``remote_cdm``, a registered file, the device folders or a plugin's own devices;
+    None when there is none.
 
     ``app_config`` is an API key's view of the config; None reads the config itself.
     """
@@ -57,6 +71,8 @@ def find_device(name: str, app_config: Any = None) -> Device | None:
     entry = next((e for e in getattr(app_config, "remote_cdm", None) or [] if e.get("name") == name), None)
     if entry:
         return Device(entry_system(entry), entry)
+    if (extra := EXTRA_DEVICES.get(name)) is not None and extra.is_file():
+        return Device("playready" if extra.suffix.lower() == ".prd" else "widevine", extra)
     directories = app_config.directories
     for path in (directories.prds / f"{name}.prd", directories.wvds / f"{name}.prd"):
         if path.is_file():

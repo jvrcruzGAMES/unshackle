@@ -115,6 +115,11 @@ def main(ctx: click.Context, version: bool, debug: bool) -> None:
         if "--quiet" in serve_args or "-q" in serve_args:
             return
 
+    if "mcp" in sys.argv[1:]:
+        # An MCP STDIO server owns stdout for its JSON-RPC wire: no banner and no update-check line.
+        # The command itself sends logs to stderr and silences the Rich console.
+        return
+
     if pins_banner(ctx.invoked_subcommand, sys.argv[1:]):
         pinned = PinnedLive(banner(), console)
         pinned.start(refresh=True)
