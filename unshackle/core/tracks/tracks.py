@@ -249,6 +249,122 @@ def _wrap_bat_command(full_command: list[str], max_line: int = 8000) -> str:
     return " ^\r\n".join(lines)
 
 
+def _chunked_ffmpeg_commands(
+    cl: list[str],
+    va_inputs: list[str],
+    va_maps: list[str],
+    va_meta: list[str],
+    va_input_count: int,
+    subtitle_groups: list[tuple[list[str], list[str], list[str]]],
+    chapters_path: Path | None,
+    set_title: bool,
+    title: str,
+    sample_duration: float | None,
+    output_path: Path,
+    max_chars: int = 30000,
+) -> tuple[list[list[str]], list[Path]]:
+    """Split a long FFmpeg mux command into chained invocations under ``max_chars``.
+
+    Windows' CreateProcess caps a command line at 32767 characters, so a title with many
+    subtitle tracks can push the single mux command past that (the process fails to start with
+    "O sistema não pode executar o programa especificado"). Split the subtitle groups into
+    chunks and emit one FFmpeg command per chunk: the first chunk muxes video+audio+chapters
+    plus the first batch of subtitles into a temporary intermediate, and each later chunk
+    remuxes the previous intermediate with ``-c copy`` and adds the next batch of subtitle
+    inputs. The last chunk writes to ``output_path``; earlier chunks write to temporary
+    intermediates the caller deletes once the mux completes.
+
+    Each subtitle group is ``(input_args, map_args, stream_meta_args)``. The map args are
+    regenerated per chunk because a chunk's input numbering differs from the single-command
+    layout (the previous intermediate is input 0 and the chunk's subtitle inputs follow it);
+    the stream-meta args carry each subtitle's global output index and are reused as-is, so a
+    subtitle keeps its language/title/disposition no matter which chunk adds it.
+
+    Returns ``(commands, intermediates)``: ``commands[i]`` writes to ``intermediates[i]`` for
+    every command but the last, which writes to ``output_path``. Run the commands in order.
+    """
+    commands: list[list[str]] = []
+    intermediates: list[Path] = []
+
+    def build_command(
+        groups: list[tuple[list[str], list[str], list[str]]],
+        prev_output: Path | None,
+        out: Path,
+        is_first: bool,
+    ) -> list[str]:
+        cmd = list(cl)
+        # Inputs: the first chunk carries video+audio (and chapters) as new inputs; later chunks
+        # read them from the previous intermediate and only add the chunk's subtitle inputs.
+        if is_first:
+            cmd += va_inputs
+            for g_inputs, _g_maps, _g_meta in groups:
+                cmd += g_inputs
+            if chapters_path is not None:
+                cmd += ["-f", "ffmetadata", "-i", str(chapters_path)]
+            # Maps: video+audio maps, then one -map per subtitle. The subtitle inputs follow the
+            # video+audio inputs, so they start at input index va_input_count.
+            cmd += va_maps
+            input_idx = va_input_count
+            for _ in groups:
+                cmd += ["-map", f"{input_idx}:s?"]
+                input_idx += 1
+        else:
+            cmd += ["-i", str(prev_output)]
+            for g_inputs, _g_maps, _g_meta in groups:
+                cmd += g_inputs
+            # Map every stream of the previous intermediate, then the chunk's new subtitles.
+            cmd += ["-map", "0"]
+            input_idx = 1
+            for _ in groups:
+                cmd += ["-map", f"{input_idx}:s?"]
+                input_idx += 1
+        # Output options shared by every chunk.
+        cmd += ["-c", "copy", "-f", "matroska"]
+        if chapters_path is not None:
+            # First chunk: chapters are a separate ffmetadata input. Later chunks: chapters ride
+            # in the previous intermediate (input 0).
+            cmd += ["-map_chapters", str(va_input_count + len(groups)) if is_first else "0"]
+        if set_title:
+            cmd += ["-metadata", f"title={title}"]
+        if is_first:
+            cmd += va_meta
+        for _g_inputs, _g_maps, g_meta in groups:
+            cmd += g_meta
+        if sample_duration is not None:
+            cmd += ["-ss", "0", "-t", f"{sample_duration:.3f}"]
+        cmd += [str(out)]
+        return cmd
+
+    # Pack subtitle groups into chunks: greedily add groups while the chunk command stays under
+    # max_chars. A chunk always gets at least one group, so even one huge group still emits.
+    chunks: list[list[tuple[list[str], list[str], list[str]]]] = []
+    remaining = list(subtitle_groups)
+    is_first = True
+    while remaining or not chunks:
+        packed: list[tuple[list[str], list[str], list[str]]] = []
+        while remaining:
+            candidate = [*packed, remaining[0]]
+            probe = build_command(candidate, None if is_first else output_path, output_path, is_first)
+            if packed and len(subprocess.list2cmdline(probe)) > max_chars:
+                break
+            packed = candidate
+            remaining.pop(0)
+        chunks.append(packed)
+        is_first = False
+
+    # Assign real output paths: every chunk but the last writes to a temporary intermediate next
+    # to the final output; the caller deletes them once the mux completes.
+    last = len(chunks) - 1
+    for i, chunk in enumerate(chunks):
+        if i < last:
+            out = output_path.with_name(f"{output_path.stem}.chunk{i}.mkv")
+            intermediates.append(out)
+        else:
+            out = output_path
+        commands.append(build_command(chunk, intermediates[i - 1] if i > 0 else None, out, i == 0))
+    return commands, intermediates
+
+
 class Tracks:
     """
     Video, Audio, Subtitle, Chapter, and Attachment Track Store.
@@ -1370,6 +1486,19 @@ class Tracks:
                 stream_meta.extend(["-disposition:a:%d" % a_out, "visual_impaired"])
             a_out += 1
 
+        # Snapshot the video+audio args before subtitles are appended, so a command that
+        # would overflow CreateProcess's 32767-char command-line cap can be split across
+        # chained FFmpeg calls without rebuilding video/audio for every chunk. va_input_count
+        # is the number of video+audio input files, i.e. the input index the first subtitle
+        # gets in the single-command layout.
+        va_inputs = list(inputs)
+        va_maps = list(maps)
+        va_meta = list(stream_meta)
+        va_input_count = input_index
+
+        # One arg group per subtitle track (inputs, maps, stream metadata). Each group keeps
+        # the global output subtitle index (s_out), so groups drop into any chunk command as-is.
+        subtitle_arg_groups: list[tuple[list[str], list[str], list[str]]] = []
         if subtitles:
             subtitle_defaults = default_flags(subtitles)
             for i, st in enumerate(subtitles):
@@ -1377,26 +1506,29 @@ class Tracks:
                     raise ValueError("Text Track must be downloaded before muxing...")
                 events.emit(events.Types.TRACK_MULTIPLEX, track=st)
 
-                # One input per subtitle track; FFmpeg copies text subtitles (SRT/ASS/WebVTT)
-                # into Matroska without re-encoding. UTF-8 is FFmpeg's default, so no charset flag.
-                inputs.extend([*sample_input_args(st), "-i", str(st.path)])
+                # FFmpeg copies text subtitles (SRT/ASS/WebVTT) into Matroska without
+                # re-encoding. UTF-8 is FFmpeg's default, so no charset flag.
+                g_inputs = [*sample_input_args(st), "-i", str(st.path)]
                 si = input_index
                 input_index += 1
-                maps.extend(["-map", f"{si}:s?"])
-
-                stream_meta.extend(["-metadata:s:s:%d" % s_out, f"language={st.mux_language}"])
+                g_maps = ["-map", f"{si}:s?"]
+                g_meta = ["-metadata:s:s:%d" % s_out, f"language={st.mux_language}"]
                 name = st.get_track_name()
                 if name:
-                    stream_meta.extend(["-metadata:s:s:%d" % s_out, f"title={name}"])
+                    g_meta += ["-metadata:s:s:%d" % s_out, f"title={name}"]
                 if subtitle_defaults[i]:
-                    stream_meta.extend(["-disposition:s:%d" % s_out, "default"])
+                    g_meta += ["-disposition:s:%d" % s_out, "default"]
                 elif st.forced:
-                    stream_meta.extend(["-disposition:s:%d" % s_out, "forced"])
+                    g_meta += ["-disposition:s:%d" % s_out, "forced"]
                 elif st.kind == "sdh":
-                    stream_meta.extend(["-disposition:s:%d" % s_out, "hearing_impaired"])
+                    g_meta += ["-disposition:s:%d" % s_out, "hearing_impaired"]
                 elif st.is_original_lang:
-                    stream_meta.extend(["-disposition:s:%d" % s_out, "original"])
+                    g_meta += ["-disposition:s:%d" % s_out, "original"]
                 s_out += 1
+                subtitle_arg_groups.append((g_inputs, g_maps, g_meta))
+                inputs.extend(g_inputs)
+                maps.extend(g_maps)
+                stream_meta.extend(g_meta)
 
         if self.chapters:
             chapters_path = config.directories.temp / config.filenames.chapters.format(
@@ -1456,6 +1588,30 @@ class Tracks:
             str(output_path),
         ]
 
+        # Windows' CreateProcess caps a command line at 32767 chars; a title with many subtitle
+        # tracks can push the single FFmpeg command past that (WinError 206). Split the subtitle
+        # groups across chained FFmpeg invocations when the command would overflow the cap; each
+        # chunk stays under max_chars, so every command launches successfully.
+        max_command_chars = 30000
+        if subtitle_arg_groups and len(subprocess.list2cmdline(full_command)) > max_command_chars:
+            commands, intermediates = _chunked_ffmpeg_commands(
+                cl=cl,
+                va_inputs=va_inputs,
+                va_maps=va_maps,
+                va_meta=va_meta,
+                va_input_count=va_input_count,
+                subtitle_groups=subtitle_arg_groups,
+                chapters_path=chapters_path,
+                set_title=bool(config.muxing.get("set_title", True)),
+                title=title,
+                sample_duration=(config.sample[1] - config.sample[0]) if config.sample else None,
+                output_path=output_path,
+                max_chars=max_command_chars,
+            )
+        else:
+            commands = [full_command]
+            intermediates = []
+
         log_event(
             "mux_start",
             level="INFO",
@@ -1464,7 +1620,8 @@ class Tracks:
                 "title": title,
                 "output_path": str(output_path),
                 "muxer": str(binaries.FFMPEG),
-                "command": full_command,
+                "command": commands[0],
+                "command_count": len(commands),
                 "video_count": len(self.videos),
                 "audio_count": len(self.audio),
                 "subtitle_count": len(self.subtitles),
@@ -1483,56 +1640,71 @@ class Tracks:
             },
         )
 
-        # Windows' CreateProcess caps the command line at 32767 chars; a title with many
-        # subtitle/audio tracks can exceed it (WinError 206, "filename or extension too long").
-        # Indirect through a batch file so CreateProcess only sees a short line; chcp 65001 keeps
-        # non-ASCII track titles intact when cmd decodes the file. cmd.exe truncates a batch
-        # file's lines at ~8191 chars, so the command is wrapped across lines at argument
-        # boundaries (joined by ^, cmd's line continuation) — every line stays under that limit.
-        bat_path: Path | None = None
-        popen_command: list[str] = full_command
-        if len(subprocess.list2cmdline(full_command)) > 30000:
-            bat_path = config.directories.temp / f"mux_{os.getpid()}_{threading.get_ident()}.bat"
-            bat_path.write_text(
-                "@echo off\r\nchcp 65001 >nul\r\n" + _wrap_bat_command(full_command) + "\r\n",
-                encoding="utf-8",
-            )
-            popen_command = ["cmd", "/c", str(bat_path)]
-
+        # Launch each FFmpeg command directly; only when one still exceeds the batch-safe
+        # threshold do we indirect through a batch file so CreateProcess only sees a short line
+        # (chcp 65001 keeps non-ASCII track titles intact when cmd decodes the file). cmd.exe
+        # truncates batch lines at ~8191 chars, so the command is wrapped across lines at
+        # argument boundaries (joined by ^, cmd's line continuation). A chunked mux runs the
+        # commands in order: the first writes a temporary intermediate, later chunks remux it,
+        # and the last writes output_path.
+        errors: list[str] = []
+        warnings: list[str] = []
+        mux_start_time = time.monotonic()
+        returncode = 0
         try:
-            errors = []
-            warnings = []
-            mux_start_time = time.monotonic()
-            # FFmpeg reports progress and diagnostics on stderr; it has no mkvmerge --gui-mode.
-            p = subprocess.Popen(
-                popen_command,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-            )
-            assert p.stderr is not None
-            for line in iter(p.stderr.readline, ""):
-                line = line.strip()
-                if not line:
-                    continue
-                low = line.lower()
-                if progress and total_length and "time=" in line:
-                    # FFmpeg stats carry "time=HH:MM:SS.cs"; turn elapsed time into a percentage.
-                    if match := re.search(r"time=(\d+):(\d+):(\d+)(?:\.(\d+))?", line):
-                        hours, minutes, seconds, frac = match.groups()
-                        elapsed = int(hours) * 3600 + int(minutes) * 60 + int(seconds)
-                        if frac:
-                            elapsed += int(frac) / (10 ** len(frac))
-                        if total_length > 0:
-                            progress(total=100, completed=min(100, round(elapsed / total_length * 100)))
-                if "error" in low:
-                    errors.append(line)
-                elif "warning" in low:
-                    warnings.append(line)
+            for chunk_i, command in enumerate(commands):
+                bat_path: Path | None = None
+                popen_command: list[str] = command
+                if len(subprocess.list2cmdline(command)) > 30000:
+                    bat_path = config.directories.temp / f"mux_{os.getpid()}_{threading.get_ident()}.bat"
+                    bat_path.write_text(
+                        "@echo off\r\nchcp 65001 >nul\r\n" + _wrap_bat_command(command) + "\r\n",
+                        encoding="utf-8",
+                    )
+                    popen_command = ["cmd", "/c", str(bat_path)]
 
-            returncode = p.wait()
+                try:
+                    # FFmpeg reports progress and diagnostics on stderr; it has no mkvmerge --gui-mode.
+                    p = subprocess.Popen(
+                        popen_command,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.PIPE,
+                    )
+                    assert p.stderr is not None
+                    for line in iter(p.stderr.readline, ""):
+                        line = line.strip()
+                        if not line:
+                            continue
+                        low = line.lower()
+                        if progress and total_length and "time=" in line:
+                            # FFmpeg stats carry "time=HH:MM:SS.cs"; turn elapsed time into a
+                            # percentage. For a chunked mux, scale the chunk's progress into the
+                            # overall range so the bar advances monotonically across chunks.
+                            if match := re.search(r"time=(\d+):(\d+):(\d+)(?:\.(\d+))?", line):
+                                hours, minutes, seconds, frac = match.groups()
+                                elapsed = int(hours) * 3600 + int(minutes) * 60 + int(seconds)
+                                if frac:
+                                    elapsed += int(frac) / (10 ** len(frac))
+                                if total_length > 0:
+                                    overall = (chunk_i + min(1.0, elapsed / total_length)) / len(commands) * 100
+                                    progress(total=100, completed=min(100, round(overall)))
+                        if "error" in low:
+                            errors.append(line)
+                        elif "warning" in low:
+                            warnings.append(line)
+
+                    rc = p.wait()
+                finally:
+                    if bat_path:
+                        bat_path.unlink(missing_ok=True)
+
+                if rc != 0:
+                    returncode = rc
+                    break
+
             mux_duration_ms = round((time.monotonic() - mux_start_time) * 1000, 1)
             output_size = output_path.stat().st_size if output_path and output_path.exists() else 0
 
@@ -1569,8 +1741,8 @@ class Tracks:
 
             return output_path, returncode, errors
         finally:
-            if bat_path:
-                bat_path.unlink(missing_ok=True)
+            for path in intermediates:
+                path.unlink(missing_ok=True)
             if chapters_path:
                 chapters_path.unlink()
             for path in cleaned:
