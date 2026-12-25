@@ -114,7 +114,8 @@ class TitleMetadata:
         return providers.resolve_by_ids(**{**ids, **self.cache_kwargs(), **kwargs})
 
     def prepare(self, titles: Titles_T, *, enrich: bool, tvdb_order: str, continuous: bool) -> Titles_T:
-        """Apply --enrich, then --tvdb-order, then --continuous-episodes, and return the titles."""
+        """Normalize the series year, then apply --enrich, --tvdb-order, and --continuous-episodes."""
+        titles = self.normalize_series_year(titles)
         if enrich:
             self.enrich(titles)
         if tvdb_order and isinstance(titles, Series):
@@ -122,6 +123,39 @@ class TitleMetadata:
         if continuous and isinstance(titles, Series):
             titles = self.apply_continuous_episodes(titles)
         return titles
+
+    def normalize_series_year(self, titles: Titles_T) -> Titles_T:
+        """Give a series its original-premiere year: the earliest episode air date, else the earliest year.
+
+        A service can date a series by its newest season or a reboot; the folder should carry the premiere
+        year, so every episode of the series shares that one year, as a media manager expects. Movies keep
+        the release year the service gave — a single film has no seasons to normalize across.
+        """
+        if not isinstance(titles, Series) or not titles:
+            return titles
+
+        premiere: int | None = None
+        for ep in titles:
+            year = self._episode_year(ep)
+            if year is not None and (premiere is None or year < premiere):
+                premiere = year
+
+        if premiere is None:
+            return titles
+        if any(ep.year != premiere for ep in titles):
+            for ep in titles:
+                ep.year = premiere
+            self.log.debug("Normalized %s to its %d premiere year.", titles[0].title, premiere)
+        return titles
+
+    @staticmethod
+    def _episode_year(ep: Episode) -> int | None:
+        """The year of an episode: its air-date year when it has one, else its own year."""
+        if isinstance(ep.air_date, date):
+            return ep.air_date.year
+        if isinstance(ep.air_date, str) and len(ep.air_date) >= 4 and ep.air_date[:4].isdigit():
+            return int(ep.air_date[:4])
+        return ep.year  # int or None; Episode coerces digit strings to int
 
     def enrich(self, titles: Titles_T) -> None:
         """Set the provider's name, year and original language on each title, then fill a series from TVDB."""

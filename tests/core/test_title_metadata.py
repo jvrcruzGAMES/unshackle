@@ -241,3 +241,54 @@ def test_a_per_title_anime_flag_keeps_the_service_provider(monkeypatch: pytest.M
     TitleMetadata(metadata_provider="tmdb").search(ep, listing=True)
 
     assert (calls.resolved[0][1]["anime"], calls.resolved[0][1]["prefer"]) == (True, "tmdb")
+
+
+def test_prepare_normalizes_a_series_to_its_premiere_year(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = Providers(monkeypatch, None)
+    series = Series(
+        [
+            episode(1, 1, year=2024, air_date=date(2024, 3, 1)),
+            episode(1, 2, year=2024, air_date=date(1999, 7, 16)),
+            episode(2, 1, year=2024, air_date=date(2026, 1, 5)),
+        ]
+    )
+    titles = TitleMetadata().prepare(series, enrich=False, tvdb_order="", continuous=False)
+    assert [t.year for t in titles] == [1999, 1999, 1999]
+    assert calls.resolved == []  # normalization alone makes no provider call
+
+
+def test_normalize_series_year_fixes_a_newest_first_service_year(monkeypatch: pytest.MonkeyPatch) -> None:
+    Providers(monkeypatch, None)
+    # A service dates the whole series by its newest season, but each episode carries its own air date.
+    series = Series(
+        [
+            episode(1, 1, year=2024, air_date="1999-07-16"),
+            episode(1, 2, year=2024, air_date="1999-07-23"),
+            episode(9, 1, year=2024, air_date="2024-06-01"),
+        ]
+    )
+    titles = TitleMetadata().normalize_series_year(series)
+    assert [t.year for t in titles] == [1999, 1999, 1999]
+    assert str(titles) == "The Show (1999)"
+
+
+def test_normalize_series_year_falls_back_to_the_episode_year(monkeypatch: pytest.MonkeyPatch) -> None:
+    Providers(monkeypatch, None)
+    series = Series([episode(1, 1, year=2005), episode(1, 2, year=1998), episode(2, 1, year=2010)])
+    titles = TitleMetadata().normalize_series_year(series)
+    assert [t.year for t in titles] == [1998, 1998, 1998]
+
+
+def test_normalize_series_year_leaves_movies_alone(monkeypatch: pytest.MonkeyPatch) -> None:
+    Providers(monkeypatch, None)
+    result = TitleMetadata().normalize_series_year(Movies([movie()]))
+    assert [(t.name, t.year) for t in result] == [("The Film", 2001)]
+
+
+def test_enrich_and_normalization_agree_on_the_premiere_year(monkeypatch: pytest.MonkeyPatch) -> None:
+    Providers(monkeypatch, found(title="The Show", year=1999))
+    series = Series(
+        [episode(1, 1, year=2024, air_date=date(2024, 3, 1)), episode(1, 2, year=2024, air_date="1999-07-16")]
+    )
+    titles = TitleMetadata().prepare(series, enrich=True, tvdb_order="", continuous=False)
+    assert [t.year for t in titles] == [1999, 1999]
