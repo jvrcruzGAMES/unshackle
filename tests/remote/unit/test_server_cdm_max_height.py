@@ -44,6 +44,14 @@ def serve_users(monkeypatch):
     monkeypatch.setattr(handlers, "request_secret_key", lambda request: request.headers.get("X-Secret-Key"))
 
 
+@pytest.fixture(autouse=True)
+def _one_cdm_pool(monkeypatch):
+    """The CDM-to-CDM fallback is covered by test_cdm_fallback / test_playready_cdm_fallback; these
+    server-CDM handover tests license with a single CDM, as before the fallback existed."""
+    monkeypatch.setattr("unshackle.core.cdm.fallback.widevine_device_names", lambda: [])
+    monkeypatch.setattr("unshackle.core.cdm.fallback.playready_device_names", lambda: [])
+
+
 def request(key):
     return SimpleNamespace(headers={"X-Secret-Key": key} if key else {})
 

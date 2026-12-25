@@ -139,6 +139,14 @@ class PlayReady(CencDrm):
                 for kid, key in dict(other.content_keys).items():
                     self.content_keys.setdefault(kid, key)
 
+    def forget_refused_headers(self) -> None:
+        """Let every WRM header be licensed again, for a licence retry with a different CDM.
+
+        The content keys already licensed stay on the DRM, so a retry only re-challenges the
+        headers the previous CDM refused or left without keys (see ``core.cdm.fallback``).
+        """
+        self._refused_headers.clear()
+
     def distinct_headers(self) -> list[WRMHeader]:
         """Return the WRM headers to license, deduplicated by the KID set each one names.
 

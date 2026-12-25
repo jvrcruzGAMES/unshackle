@@ -17,7 +17,7 @@ import pytest
 from tests.admission import refusal
 from unshackle.core.config import config
 from unshackle.core.manifests.dash import DASH
-from unshackle.core.tracks import Audio, Chapter, Subtitle, Tracks, Video
+from unshackle.core.tracks import Audio, Chapter, Chapters, Subtitle, Tracks, Video
 from unshackle.core.tracks.track import parse_sidx
 from unshackle.core.utils.click_types import SAMPLE_RANGE
 from unshackle.core.utils.xml import load_xml
@@ -247,24 +247,45 @@ def test_the_mux_shifts_each_track_and_cuts_to_the_window(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mux_args: Callable[..., list[str]]
 ) -> None:
     monkeypatch.setattr(config, "sample", (121, 181))
+    chapter_text: list[str] = []
+    real_ffmetadata = Chapters.ffmetadata
+
+    def capture_ffmetadata(chapters: Chapters, length: float) -> str:
+        text = real_ffmetadata(chapters, length)
+        chapter_text.append(text)
+        return text
+
+    monkeypatch.setattr(Chapters, "ffmetadata", capture_ffmetadata)
     command = mux_command(tmp_path, mux_args)
 
-    def sync_before(name: str) -> str:
+    def shift_before(name: str) -> str:
         file_at = command.index(str(tmp_path / name))
         options = command[:file_at]
-        sync_at = len(options) - 1 - options[::-1].index("--sync")
-        assert all(not arg.endswith((".mp4", ".srt")) for arg in command[sync_at:file_at]), (
-            "the --sync is another file's"
+        off_at = len(options) - 1 - options[::-1].index("-itsoffset")
+        assert all(not arg.endswith((".mp4", ".srt")) for arg in command[off_at:file_at]), (
+            "the -itsoffset is another file's"
         )
-        return command[sync_at + 1]
+        return command[off_at + 1]
 
-    assert command[command.index("--split") + 1] == "parts:1.500s-61.500s"
-    assert sync_before("v.mp4") == "-1:500"
-    assert "--sync" not in command[: command.index(str(tmp_path / "a.mp4"))][-12:], "the earliest track is not moved"
-    assert sync_before("s1.srt") == "-1:1500"
-    assert sync_before("s2.srt") == "-1:-119500"
-    assert command[command.index("--chapter-sync") + 1] == "-119500"
-    assert command.index("--chapter-sync") < command.index("--chapters")
+    # Each track gets an -itsoffset so its main content starts at 0; the earliest track (a.mp4 at
+    # 119.5 s) still shifts, only a track already at 0 (s2.srt) gets none.
+    assert shift_before("v.mp4") == "-120.000"
+    assert shift_before("a.mp4") == "-119.500"
+    assert shift_before("s1.srt") == "-121.000"
+    s1_at = command.index(str(tmp_path / "s1.srt"))
+    s2_at = command.index(str(tmp_path / "s2.srt"))
+    assert command[s1_at + 1 : s2_at] == ["-i"], "the track already at 0 is not shifted"
+    # The window is cut with -ss 0 -t <length> for the 121-181 sample.
+    assert command[command.index("-ss") + 1] == "0"
+    assert command[command.index("-t") + 1] == "60.000"
+    # Chapters ride an ffmetadata input mapped into the output.
+    assert "-map_chapters" in command
+    assert any(a == "-f" and command[i + 1] == "ffmetadata" for i, a in enumerate(command))
+    # The chapters are windowed to the sample timeline: "Scene" at 00:02:05 is shifted by
+    # -sample_base (119.5 s) to START=5500, and the window ends it at END=60000.
+    assert "START=5500" in chapter_text[0]
+    assert "END=60000" in chapter_text[0]
+    assert "title=Scene" in chapter_text[0]
 
 
 def test_a_full_download_adds_no_sample_options(
@@ -272,7 +293,7 @@ def test_a_full_download_adds_no_sample_options(
 ) -> None:
     monkeypatch.setattr(config, "sample", None)
     command = mux_command(tmp_path, mux_args)
-    assert not {"--split", "--sync", "--chapter-sync"} & set(command)
+    assert not {"-ss", "-t", "-itsoffset"} & set(command)
 
 
 def test_sample_range_reads_a_window() -> None:

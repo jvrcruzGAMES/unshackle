@@ -82,16 +82,17 @@ def test_only_the_main_track_or_a_lone_variant_gets_the_mkv_default_flag(
 ) -> None:
     def defaults(tracks: Tracks) -> list[str]:
         args = mux_args(tracks)
-        return [args[i + 1] for i, arg in enumerate(args) if arg == "--default-track"]
+        return [args[i + 1] for i, arg in enumerate(args) if arg.startswith("-disposition:a:")]
 
     pair = downloaded_tracks(tmp_path, [("en", True), ("en", True)], [])
     pair.audio[1].data["audio_variant"] = True
-    assert defaults(pair) == ["0:True", "0:False"]
+    # The main track is default; the variant keeps the original flag but not default.
+    assert defaults(pair) == ["default", "original"]
     first = downloaded_tracks(tmp_path, [("en", True), ("en", True)], [])
     first.audio[0].data["audio_variant"] = True
-    assert defaults(first) == ["0:False", "0:True"]
+    assert defaults(first) == ["original", "default"]
     monkeypatch.setitem(config.muxing, "default_language", {"audio": "en"})
-    assert defaults(first) == ["0:False", "0:True"]
+    assert defaults(first) == ["original", "default"]
     lone = downloaded_tracks(tmp_path, [("en", True)], [])
     lone.audio[0].data["audio_variant"] = True
-    assert defaults(lone) == ["0:True"]
+    assert defaults(lone) == ["default"]

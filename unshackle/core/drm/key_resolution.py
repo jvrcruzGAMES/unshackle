@@ -22,6 +22,7 @@ from rich.tree import Tree
 from unshackle.core import binaries, plugins
 from unshackle.core.cdm.choice import SYSTEMS
 from unshackle.core.cdm.detect import cdm_system, is_playready_cdm, plugin_device
+from unshackle.core.cdm.fallback import with_cdm_fallback
 from unshackle.core.console import console
 from unshackle.core.constants import DOWNLOAD_CANCELLED, AnyTrack, DownloadCancelled
 from unshackle.core.drm import (
@@ -1195,7 +1196,16 @@ class ContentKeyResolver:
                 track_kid = track_kid or drm.kid
             else:
                 certificate = partial(self.service.get_widevine_service_certificate, title=title, track=track)
-                get_keys = partial(drm.get_content_keys, cdm=track_cdm, licence=licence, certificate=certificate)
+                # When the selected CDM is rejected by the licence server (or cannot get the content keys),
+                # the licence falls back to another CDM of the same system - a different .wvd/.prd in the
+                # device folders - before the download cancels. With no other CDM the last error is raised.
+                get_keys = with_cdm_fallback(
+                    drm,
+                    lambda cdm: partial(drm.get_content_keys, cdm=cdm, licence=licence, certificate=certificate),
+                    track_cdm,
+                    chooser=self.cdms,
+                    track_kid=track_kid,
+                )
             self._license_drm(drm, get_keys, track, title, track_kid, table, cdm_only, force)
             if self.export:
                 self.export(title, track, drm)

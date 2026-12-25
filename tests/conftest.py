@@ -156,21 +156,35 @@ def example_service(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture
 def mux_args(monkeypatch: pytest.MonkeyPatch) -> Callable[..., list[str]]:
-    """Run Tracks.mux up to mkvmerge and return its arguments; ``ids`` is what the track ID probe reports."""
+    """Run Tracks.mux up to FFmpeg and return its arguments.
+
+    The FFmpeg mux maps each input stream by type (``-map N:v?``), so it probes no track IDs.
+    """
+
+    import subprocess
 
     class Stop(Exception):
         pass
 
-    def run(tracks: Any, ids: dict[str, int] | None = None, title: str = "Title", **kwargs: Any) -> list[str]:
+    def run(tracks: Any, title: str = "Title", **kwargs: Any) -> list[str]:
         captured: list[list[str]] = []
 
         def fake_popen(args: list[str], **_: object) -> None:
             captured.append(args)
             raise Stop
 
+        def fake_run(args: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+            # The ffprobe probes the FFmpeg mux runs before its Popen: a plausible duration so the
+            # mux reaches the command under test. The start_time probe answers N/A so
+            # probe_source_start falls back to the track's sample_start, which keeps the per-input
+            # -itsoffset re-base observable and distinct per track.
+            entries = " ".join(args)
+            stdout = "N/A\n" if "start_time" in entries else "10.0\n"
+            return subprocess.CompletedProcess(args, 0, stdout, "")
+
         monkeypatch.setattr("unshackle.core.tracks.tracks.subprocess.Popen", fake_popen)
-        monkeypatch.setattr("unshackle.core.tracks.tracks.file_track_ids", lambda path: ids or {"video": 0})
-        monkeypatch.setattr(binaries, "MKVToolNix", Path("mkvmerge"))
+        monkeypatch.setattr("unshackle.core.tracks.tracks.subprocess.run", fake_run)
+        monkeypatch.setattr(binaries, "FFMPEG", Path("ffmpeg"))
         with pytest.raises(Stop):
             tracks.mux(title, delete=False, **kwargs)
         return captured[0]

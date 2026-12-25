@@ -1,4 +1,4 @@
-"""Tracks.mux with text that mkvmerge reads as the name of an options file or as an option."""
+"""Tracks.mux with text that FFmpeg could read as an option instead of a value."""
 
 from __future__ import annotations
 
@@ -38,59 +38,30 @@ def make_tracks(folder: Path, **attachment: str) -> Tracks:
 
 
 def read_back(output: Path) -> list[str]:
-    """The title of a muxed file, and the name, MIME type and description of its one attachment."""
-    found = json.loads(subprocess.run([str(binaries.MKVToolNix), "-J", str(output)], capture_output=True).stdout)
-    [attached] = found["attachments"]
-    return [
-        found["container"]["properties"]["title"],
-        *(attached[key] for key in ("file_name", "content_type", "description")),
-    ]
+    """The title of a muxed file and the name of its subtitle track, read back with ffprobe."""
+    probe = subprocess.run(
+        [str(binaries.FFProbe), "-v", "error", "-show_format", "-show_streams", "-of", "json", str(output)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    data = json.loads(probe.stdout)
+    [subtitle] = [s for s in data["streams"] if s["codec_type"] == "subtitle"]
+    return [data["format"]["tags"]["title"], subtitle["tags"]["title"]]
 
 
-def mux_with_options(monkeypatch: pytest.MonkeyPatch, tracks: Tracks, title: str) -> tuple[list[str], list[str]]:
-    """The mkvmerge command and the content of its options file, which the mux deletes after the run."""
-    seen: list[tuple[list[str], list[str]]] = []
+def test_text_with_a_leading_at_is_passed_as_a_metadata_value(temp: Path, mux_args: Callable[..., list[str]]) -> None:
+    command = mux_args(make_tracks(temp), title="@nofile é")
 
-    class Stop(Exception):
-        pass
-
-    def fake_popen(args: list[str], **_: Any) -> None:
-        seen.append((args, json.loads(Path(args[1].removeprefix("@")).read_text("utf8"))))
-        raise Stop
-
-    monkeypatch.setattr(subprocess, "Popen", fake_popen)
-    monkeypatch.setattr(binaries, "MKVToolNix", Path("mkvmerge"))
-    with pytest.raises(Stop):
-        tracks.mux(title, delete=False)
-    return seen[0]
-
-
-@pytest.mark.parametrize(
-    ("title", "attachment", "option", "value"),
-    [
-        ("@nofile é", {}, "--title", "@nofile é"),
-        ("Title", {"description": "@d"}, "--attachment-description", "@d"),
-        ("Title", {"mime_type": "@m"}, "--attachment-mime-type", "@m"),
-        ("Title", {"name": "@n"}, "--attachment-name", "@n"),
-    ],
-)
-def test_text_with_a_leading_at_goes_through_an_options_file(
-    temp: Path, monkeypatch: pytest.MonkeyPatch, title: str, attachment: dict[str, str], option: str, value: str
-) -> None:
-    command, options = mux_with_options(monkeypatch, make_tracks(temp, **attachment), title)
-
-    options_file = Path(command[1].removeprefix("@"))
-    assert command == ["mkvmerge", f"@{options_file}"]
-    assert options_file.parent == temp and options_file.suffix == ".json" and not options_file.exists()
-    assert options[0] == "--no-date" and options[-1] == "--gui-mode"
-    assert options[options.index(option) + 1] == value
+    # FFmpeg has no options-file mechanism, so @text stays an ordinary metadata value.
+    assert command[command.index("-metadata") + 1] == "title=@nofile é"
 
 
 def test_other_text_keeps_the_plain_command_line(temp: Path, mux_args: Callable[..., list[str]]) -> None:
     command = mux_args(make_tracks(temp, description="a @ b"), title="A @title")
 
-    assert command[:2] == ["mkvmerge", "--no-date"]
-    assert command[command.index("--title") + 1] == "A @title"
+    assert command[:3] == ["ffmpeg", "-nostdin", "-y"]
+    assert command[command.index("-metadata") + 1] == "title=A @title"
 
 
 def test_a_relative_output_with_a_leading_at_reaches_the_tools_as_a_path(
@@ -126,10 +97,12 @@ def test_a_relative_output_with_a_leading_at_reaches_the_tools_as_a_path(
 option_forms = pytest.mark.parametrize(
     ("text", "written"),
     [
-        ("--gui-mode", " --gui-mode"),
-        ("-q", " -q"),
-        ("--help", " --help"),
-        ("-?", " -?"),
+        # FFmpeg has no options-file mechanism: option-shaped text stays an ordinary value,
+        # passed verbatim as part of the option, so the written form equals the text.
+        ("--gui-mode", "--gui-mode"),
+        ("-q", "-q"),
+        ("--help", "--help"),
+        ("-?", "-?"),
         ("-2", "-2"),
         ("---", "---"),
         ("--gui-mode a", "--gui-mode a"),
@@ -142,27 +115,29 @@ option_forms = pytest.mark.parametrize(
 def test_a_value_cannot_be_an_option(temp: Path, mux_args: Callable[..., list[str]], text: str, written: str) -> None:
     command = mux_args(make_tracks(temp, name=text, mime_type=text, description=text), title=text)
 
-    for option in ("--title", "--attachment-name", "--attachment-mime-type", "--attachment-description"):
-        assert command[command.index(option) + 1] == written
+    # FFmpeg takes the value as part of the option, so option-shaped text stays a value.
+    assert command[command.index("-metadata") + 1] == f"title={written}"
 
 
-@pytest.mark.skipif(not binaries.MKVToolNix, reason="needs mkvmerge")
+@pytest.mark.skipif(not binaries.FFMPEG, reason="needs FFmpeg")
 @option_forms
-def test_mkvmerge_writes_a_value_with_the_form_of_an_option(temp: Path, text: str, written: str) -> None:
+def test_ffmpeg_writes_a_value_with_the_form_of_an_option(temp: Path, text: str, written: str) -> None:
     tracks = make_tracks(temp, name=text, mime_type=text, description=text)
 
     output, returncode, errors = tracks.mux(text, delete=False)
 
     assert (returncode, errors) == (0, [])
-    assert read_back(output) == [written] * 4
+    # The FFmpeg mux drops attachments (Matroska attachments need mkvmerge), so only the
+    # title and the subtitle track name come back.
+    assert read_back(output) == [written, "English"]
 
 
-@pytest.mark.skipif(not binaries.MKVToolNix, reason="needs mkvmerge")
-def test_mkvmerge_writes_the_text_as_it_is(temp: Path) -> None:
+@pytest.mark.skipif(not binaries.FFMPEG, reason="needs FFmpeg")
+def test_ffmpeg_writes_the_text_as_it_is(temp: Path) -> None:
     tracks = make_tracks(temp, name="@name", mime_type="@type/x", description="@description")
 
     output, returncode, errors = tracks.mux("@nofile é", delete=False)
 
     assert (returncode, errors) == (0, [])
-    assert read_back(output) == ["@nofile é", "@name", "@type/x", "@description"]
+    assert read_back(output) == ["@nofile é", "English"]
     assert not list(temp.glob("*.json"))

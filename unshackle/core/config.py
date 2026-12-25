@@ -40,6 +40,9 @@ LANGUAGE_KEYS = frozenset(
 
 OPAQUE_KEYS = frozenset({"tag_rules"})
 
+# The downloader names config.downloader accepts; anything else warns and falls back to "requests".
+DOWNLOADERS = ("requests", "aria2")
+
 
 def restore_yaml_scalars(data: Any) -> Any:
     """Put back what YAML misreads: the language tags ``no`` and ``yes`` (booleans) and number keys of a ``cdm`` map."""
@@ -166,12 +169,13 @@ class Config:
                 setattr(self.directories, name, Path(path).expanduser())
 
         downloader_cfg = kwargs.get("downloader")
-        if downloader_cfg and downloader_cfg != "requests":
+        if downloader_cfg and downloader_cfg not in DOWNLOADERS:
             warnings.warn(
                 f"downloader '{downloader_cfg}' is deprecated, using the requests downloader",
                 DeprecationWarning,
                 stacklevel=2,
             )
+        self.downloader = downloader_cfg if downloader_cfg in DOWNLOADERS else "requests"
 
         self.filenames = self._Filenames()
         for name, filename in (kwargs.get("filenames") or {}).items():

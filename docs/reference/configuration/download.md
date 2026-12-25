@@ -188,6 +188,30 @@ use the archive. Remote service selection uses the local job's completion archiv
 server's library. Skipped receipts are reported as `already_present` and complete successfully;
 this does not change the separate missing-track `skipped_titles` behaviour.
 
+## `downloader`
+
+- **Type:** `str` &nbsp;·&nbsp; **Default:** `"requests"`
+
+Which downloader fetches segments and files.
+
+| Value | Behaviour |
+|-------|-----------|
+| `requests` | The built-in threaded downloader: a worker pool of HTTPS requests with adaptive chunk sizing, retries, and optional multiprocess fan-out. |
+| `aria2` | Runs [aria2c](https://aria2.github.io/) as a subprocess: every file downloads over several parallel connections, several files download at once, and partial files resume between runs through aria2c's `.aria2` control files. |
+
+With `aria2`, the worker count (`dl.workers`) scales aria2c's connections per file and its
+file concurrency. Headers, cookies, and the proxy still travel as they do for `requests`; the
+aria2c subprocess cannot reuse a Python session's TLS fingerprint, so a service that depends on
+one keeps it with the `requests` downloader. When the aria2c binary is not installed, `aria2`
+falls back to `requests` for that download.
+
+`unshackle setup` installs aria2c on Windows; on Linux and macOS install the `aria2` package
+(`apt`, `dnf`, or `pacman`). Any other value emits a `DeprecationWarning` and uses `requests`.
+
+```yaml title="Fetch segments with aria2c"
+downloader: aria2
+```
+
 ## `continue_downloads`
 
 - **Type:** `bool` &nbsp;·&nbsp; **Default:** `false`

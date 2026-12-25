@@ -79,8 +79,15 @@ def downloaded_tracks(tmp_path: Path, audio: list[tuple[str, bool]], subtitles: 
     return tracks
 
 
-def subtitle_defaults(args: list[str], count: int) -> list[str]:
-    return [args[i + 1] for i, arg in enumerate(args) if arg == "--default-track"][-count:]
+def subtitle_defaults(args: list[str], count: int) -> list[str | None]:
+    """The FFmpeg ``-disposition:s:N`` word of each subtitle stream, None when it gets none."""
+    flags: list[str | None] = [None] * count
+    for i, arg in enumerate(args):
+        if arg.startswith("-disposition:s:") and i + 1 < len(args):
+            idx = int(arg.split(":")[-1])
+            if idx < count:
+                flags[idx] = args[i + 1]
+    return flags
 
 
 def test_mux_reads_default_subtitle_type(
@@ -95,7 +102,9 @@ def test_mux_reads_default_subtitle_type(
     with caplog.at_level(logging.WARNING):
         args = mux_args(tracks)
 
-    assert subtitle_defaults(args, 3) == ["0:False", "0:False", "0:True"]
+    # "full" is not a type; CC counts as SDH, so the SDH subtitle (en) is the default,
+    # the forced one keeps its forced flag and the normal one gets no flag.
+    assert subtitle_defaults(args, 3) == ["forced", None, "default"]
     assert "'full' is not a subtitle type" in caplog.text
 
 
@@ -103,17 +112,15 @@ def test_the_hearing_impaired_flag_marks_sdh_and_cc(tmp_path: Path, mux_args: Ca
     tracks = downloaded_tracks(tmp_path, [("en", True)], [("en", "normal"), ("en", "sdh"), ("en", "cc")])
     args = mux_args(tracks)
 
-    assert [args[i + 1] for i, arg in enumerate(args) if arg == "--hearing-impaired-flag"] == [
-        "0:False",
-        "0:True",
-        "0:True",
-    ]
+    # No type configured, so no subtitle is default; SDH and CC get the hearing-impaired flag.
+    assert subtitle_defaults(args, 3) == [None, "hearing_impaired", "hearing_impaired"]
 
 
 def test_the_forced_default_follows_the_default_audio(tmp_path: Path, mux_args: Callable[..., list[str]]) -> None:
     tracks = downloaded_tracks(tmp_path, [("en", False), ("pl", True)], [("en", "forced"), ("pl", "forced")])
 
-    assert subtitle_defaults(mux_args(tracks), 2) == ["0:False", "0:True"]
+    # The original-language audio is pl, so its forced subtitle is the default one.
+    assert subtitle_defaults(mux_args(tracks), 2) == ["forced", "default"]
 
 
 @pytest.mark.parametrize("mp4", [False, True])

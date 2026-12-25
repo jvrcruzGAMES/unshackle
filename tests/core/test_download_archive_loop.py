@@ -212,11 +212,11 @@ def test_api_scopes_and_unowned_worker_do_not_use_cli_archive(run):
 
 
 def test_mux_failure_does_not_record(monkeypatch, run, events):
-    monkeypatch.setattr(Tracks, "mux", lambda *a, **k: (Path("unused.mkv"), 2, ["mux failed"]))
+    monkeypatch.setattr(Tracks, "mux", lambda *a, **k: (Path("unused.mkv"), 2, ["error: mux failed"]))
     with pytest.raises(RunStopped) as exc:
         run()
     assert exc.value.code == 1
-    assert exc.value.reason.startswith("mkvmerge failed (exit 2): mux failed")
+    assert exc.value.reason.startswith("FFmpeg failed (exit 2): error: mux failed")
     assert events == [("failure", f"RunStopped: {exc.value.reason}")]
     assert not DownloadArchive(config.directories.cache).path.exists()
 

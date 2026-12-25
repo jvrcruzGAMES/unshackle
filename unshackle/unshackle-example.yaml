@@ -49,6 +49,10 @@ output_template:
 cdm:
   default: WVD_1
 
+# --- Downloader --- docs/reference/configuration/download.md#downloader
+# 'requests' (default) or 'aria2' (aria2c: multi-connection, resumable).
+# downloader: aria2
+
 # --- Key vaults --- docs/DRM_CONFIG.md
 # Where obtained Content Encryption Keys (CEKs) are stored and retrieved.
 key_vaults:

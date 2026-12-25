@@ -53,6 +53,13 @@ def get_dependencies() -> list[dict]:
             "cat": "Core",
         },
         {
+            "name": "aria2c",
+            "binary": binaries.Aria2c,
+            "required": False,
+            "desc": "Multi-connection downloads",
+            "cat": "Core",
+        },
+        {
             "name": "MP4Box",
             "binary": binaries.MP4Box,
             "required": False,

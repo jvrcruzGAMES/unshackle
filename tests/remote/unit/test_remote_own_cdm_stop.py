@@ -42,6 +42,14 @@ def no_cancel():
     DOWNLOAD_CANCELLED.clear()
 
 
+@pytest.fixture(autouse=True)
+def _one_cdm_pool(monkeypatch):
+    """The CDM-to-CDM fallback is covered by test_cdm_fallback / test_playready_cdm_fallback; these
+    server-CDM handover tests license with a single CDM, as before the fallback existed."""
+    monkeypatch.setattr("unshackle.core.cdm.fallback.widevine_device_names", lambda: [])
+    monkeypatch.setattr("unshackle.core.cdm.fallback.playready_device_names", lambda: [])
+
+
 def own_widevine(*kids, refuse=None):
     """A Widevine DRM whose licence with this machine's device gives the key of its first KID, or raises ``refuse``."""
     drm = widevine(*(kids or (KID,)))

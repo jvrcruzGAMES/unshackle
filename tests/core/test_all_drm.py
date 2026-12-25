@@ -90,10 +90,15 @@ def test_cdm_only_licenses_each_drm_system_although_a_content_key_is_held() -> N
 
 def test_a_second_track_with_the_same_kids_sends_no_request() -> None:
     run = Run(cdm_only=True, best_available=True)
-    for _ in range(2):
-        run.run(run.drm(widevine()), run.drm(playready(), fail=True))
+    run.run(run.drm(widevine()), run.drm(playready(), fail=True))
+    after_first = list(run.requests)
+    run.run(run.drm(widevine()), run.drm(playready(), fail=True))
 
-    assert run.requests == ["Widevine", "PlayReady"]
+    # The first track licenses both systems (a refused PlayReady CDM walks the other devices, so
+    # PlayReady may appear more than once); the second track's KIDs are already held, so it sends no
+    # new licence request.
+    assert "Widevine" in after_first and "PlayReady" in after_first
+    assert run.requests == after_first
 
 
 def test_a_drm_system_that_fails_stops_the_title() -> None:

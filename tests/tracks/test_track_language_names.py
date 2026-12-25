@@ -114,7 +114,7 @@ def test_a_service_name_wins() -> None:
     assert sub("zh", name="简体中文").get_track_name() == "简体中文"
 
 
-def test_mkvmerge_gets_the_subtitle_script_and_name(tmp_path: Path, mux_args: Callable[..., list[str]]) -> None:
+def test_ffmpeg_gets_the_subtitle_script_and_name(tmp_path: Path, mux_args: Callable[..., list[str]]) -> None:
     video = Video(id_="v", url="https://x/v", codec=Video.Codec.AVC, language="zh-TW", width=1920, height=1080)
     audio = Audio(id_="a", url="https://x/a", codec=Audio.Codec.AAC, language="zh-TW", bitrate=1)
     subtitle = sub("zh-TW")
@@ -124,14 +124,18 @@ def test_mkvmerge_gets_the_subtitle_script_and_name(tmp_path: Path, mux_args: Ca
 
     args = mux_args(Tracks([video, audio, subtitle]), output_path=tmp_path / "o.mkv")
 
-    def last_option(file: str, flag: str) -> str:
-        """Return the value of the last flag given before the file, which is the one mkvmerge applies to it."""
-        before = args[: args.index(str(tmp_path / file))]
-        return before[len(before) - before[::-1].index(flag)]
+    def stream_value(stream_type: str, index: int, key: str) -> str:
+        """The value of the ``-metadata:s:<type>:<index> <key>=<value>`` pair for one stream."""
+        flag = f"-metadata:s:{stream_type}:{index}"
+        return next(
+            args[i + 1].split("=", 1)[1]
+            for i, arg in enumerate(args[:-1])
+            if arg == flag and args[i + 1].startswith(f"{key}=")
+        )
 
-    assert last_option("s.vtt", "--language") == "0:zh-Hant-TW"
-    assert last_option("s.vtt", "--track-name") == "0:Chinese (Traditional)"
-    assert last_option("a.mp4", "--language") == "0:zh-TW"
+    assert stream_value("s", 0, "language") == "zh-Hant-TW"
+    assert stream_value("s", 0, "title") == "Chinese (Traditional)"
+    assert stream_value("a", 0, "language") == "zh-TW"
 
 
 def test_a_language_assigned_as_text_later_is_parsed() -> None:

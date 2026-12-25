@@ -105,8 +105,12 @@ def test_mux_passes_the_vp9_args_and_keeps_the_hevc_hlg_flag(
 ) -> None:
     monkeypatch.setattr(binaries, "FFProbe", None)
 
-    vp9 = mux_args(Tracks(make_video(tmp_path, Video.Codec.VP9, Video.Range.HDR10)), {"video": 0})
-    hevc = mux_args(Tracks(make_video(tmp_path, Video.Codec.HEVC, Video.Range.HLG)), {"video": 0})
+    vp9 = mux_args(Tracks(make_video(tmp_path, Video.Codec.VP9, Video.Range.HDR10)))
+    hevc = mux_args(Tracks(make_video(tmp_path, Video.Codec.HEVC, Video.Range.HLG)))
 
-    assert vp9[vp9.index("--colour-transfer-characteristics") + 1] == "0:16"
-    assert hevc[hevc.index("--color-transfer-characteristics") + 1] == "0:18"
+    # FFmpeg takes named colour values, not mkvmerge's CICP numbers: HDR10 VP9 (CICP 9/16/9)
+    # becomes bt2020 / pq / bt2020nc, and the HLG HEVC track keeps its hlg transfer.
+    assert vp9[vp9.index("-color_primaries") + 1] == "bt2020"
+    assert vp9[vp9.index("-color_trc") + 1] == "pq"
+    assert vp9[vp9.index("-colorspace") + 1] == "bt2020nc"
+    assert hevc[hevc.index("-color_trc") + 1] == "hlg"

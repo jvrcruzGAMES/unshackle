@@ -39,12 +39,11 @@ def vvc_tracks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Tracks:
 
 
 def video_codecs(path: Path) -> list[str]:
-    return [t["properties"]["codec_id"] for t in tracks_module.mkvmerge_tracks(path) if t["type"] == "video"]
+    codec = tracks_module.mkv_video_codec_id(path)
+    return [codec] if codec else []
 
 
 def test_an_h266_track_is_muxed_as_vvc(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    if not binaries.MKVToolNix:
-        pytest.skip("needs mkvmerge")
     monkeypatch.setattr(config, "output_template", {"movies": "{title}.{video}"})
     tracks = vvc_tracks(tmp_path, monkeypatch)
     out, code, _ = tracks.mux("t", delete=False, audio_expected=False, output_path=tmp_path / "out.mkv")
@@ -67,8 +66,7 @@ def test_the_mp4box_route_gets_the_original_h266_file(tmp_path: Path, monkeypatc
 
 def test_a_remux_with_the_wrong_codec_id_stops_the_mux(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     tracks = vvc_tracks(tmp_path, monkeypatch)
-    old_ffmpeg = [{"type": "video", "properties": {"codec_id": "V_MS/VFW/FOURCC"}}]
-    monkeypatch.setattr(tracks_module, "mkvmerge_tracks", lambda path: old_ffmpeg)
+    monkeypatch.setattr(tracks_module, "mkv_video_codec_id", lambda path: "V_MS/VFW/FOURCC")
     with pytest.raises(RuntimeError, match="FFmpeg wrote H.266 as V_MS/VFW/FOURCC"):
         tracks_module.remux_vvc(tracks.videos[0].path)
     assert not list((tmp_path / "temp").iterdir())

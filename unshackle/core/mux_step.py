@@ -321,20 +321,22 @@ def mux_title(
             for muxed_path, return_code, errors in sorted(mux_results, key=lambda result: result[1] in (0, 1)):
                 bad_exit = return_code not in (0, 1)
                 failed = bad_exit or not muxed_path.exists()
-                error_lines = [e for e in errors if not e.startswith("#GUI#warning")]
+                # FFmpeg writes plain lines to stderr: lines containing "error" were collected by
+                # Tracks.mux as errors, everything else is a warning or progress line.
+                error_lines = [e for e in errors if "error" in e.lower()]
                 if failed and not failure:
-                    tool = "MP4Box" if muxed_path.suffix == ".mp4" else "mkvmerge"
+                    tool = "MP4Box" if muxed_path.suffix == ".mp4" else "FFmpeg"
                     exit_text = f"signal {-return_code}" if return_code < 0 else f"exit {return_code}"
-                    reason = tool_reason("\n".join(e.removeprefix("#GUI#error") for e in error_lines))
+                    reason = tool_reason("\n".join(error_lines))
                     if not reason and not bad_exit:
                         reason = "wrote no file"
                     failure = f"{tool} failed ({exit_text}){f': {reason}' if reason else ''}"
                 elif not failed and (return_code == 1 or errors):
-                    log.warning("mkvmerge had at least one warning or error, continuing anyway...")
+                    log.warning("FFmpeg had at least one warning or error, continuing anyway...")
                 for line in errors:
                     if failed and line in error_lines:
                         log.debug(line)
-                    elif line.startswith("#GUI#error"):
+                    elif "error" in line.lower():
                         log.error(line)
                     else:
                         log.warning(line)

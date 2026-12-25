@@ -99,14 +99,14 @@ def test_dts_uhd_audio_routes_the_mux_to_mp4(tmp_path: Path, monkeypatch: pytest
     assert captured[0].kwargs["stderr"] is subprocess.STDOUT
 
 
-def test_other_audio_still_muxes_with_mkvmerge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_other_audio_still_muxes_with_ffmpeg(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(binaries, "MP4Box", None, raising=False)
-    monkeypatch.setattr("unshackle.core.tracks.tracks.binaries.MKVToolNix", None)
+    monkeypatch.setattr(binaries, "FFMPEG", None)
 
     tracks = build_tracks(tmp_path, b"dtsh")
-    # reaching the mkvmerge requirement proves the DTS-UHD branch was not taken; MP4Box
+    # reaching the FFmpeg requirement proves the DTS-UHD branch was not taken; MP4Box
     # is None here too, so the MP4 branch would have raised about MP4Box instead
-    with pytest.raises(RuntimeError, match="MKVToolNix"):
+    with pytest.raises(RuntimeError, match="FFmpeg"):
         tracks.mux("Title", delete=False, output_path=tmp_path / "out.muxed.mkv")
 
 

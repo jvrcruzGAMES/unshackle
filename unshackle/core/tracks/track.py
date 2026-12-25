@@ -27,7 +27,7 @@ from unshackle.core.cdm.choice import SYSTEMS
 from unshackle.core.cdm.detect import cdm_system, is_playready_cdm
 from unshackle.core.config import config
 from unshackle.core.constants import DOWNLOAD_CANCELLED, DOWNLOAD_LICENCE_ONLY, DownloadCancelled
-from unshackle.core.downloaders.requests import requests
+from unshackle.core.downloaders import default_downloader
 from unshackle.core.drm import DRM_T, CustomDRM, PlayReady, Widevine
 from unshackle.core.drm.cenc import cenc_key, init_kid
 from unshackle.core.drm.verify import (
@@ -502,7 +502,7 @@ class Track:
                 raise TypeError(f"Expected drm to be an iterable, not {type(drm)}") from None
 
         if downloader is None:
-            downloader = requests
+            downloader = default_downloader()
 
         self.path: Path | None = None
         self.url = url

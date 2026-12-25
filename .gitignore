@@ -263,3 +263,24 @@ tests/remote/e2e/fixtures/fixtures.yaml
 
 # Maintainer-side scripts, kept local
 tools/
+
+# Local artifacts and secrets - not for GitHub
+clcs_cookies.json
+clcs_auth_cookies.json
+downloads_test/
+dl_log*.txt
+diag_*.py
+probe_*.py
+diff_cli_challenge.py
+extract_cli_pssh.py
+verify_geo_region.py
+verify_mcp_path.py
+
+# per-user config and credential files (may contain secrets - not for GitHub)
+*cookies*.json
+*credentials*.json
+*credentials*.yaml
+secrets.yaml
+secrets.json
+config.local.yaml
+*.local.yaml

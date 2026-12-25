@@ -119,7 +119,9 @@ def test_a_refused_licence_without_the_track_key_reports_the_licence_error(
     with pytest.raises(click.ClickException, match="^Licence request failed$"):
         prepare(keys, widevine(KID_A, KID_B), KID_A, table)
 
-    assert not [r for r in caplog.records if r.levelname == "WARNING"]
+    # The CDM fallback logs its per-retry rejections on the "cdm" logger; the licence-turn
+    # behaviour under test is that no other warning is raised.
+    assert not [r for r in caplog.records if r.levelname == "WARNING" and r.name != "cdm"]
     tree = list(table.columns[0].cells)[-1]
     assert "Licence request failed" in str(tree.children[-1].label)
 
@@ -175,6 +177,8 @@ def test_a_refused_licence_keeps_the_known_keys_when_the_track_kid_is_unknown(
     prepare(keys, drm, None, key_table())
 
     assert drm.content_keys == {KID_A: KEYS[KID_A]}
-    assert [r.getMessage() for r in caplog.records if r.levelname == "WARNING"] == [
+    # The CDM fallback logs its per-retry rejections on the "cdm" logger; the licence-turn
+    # behaviour under test is the resolver's single "Licence failed" warning.
+    assert [r.getMessage() for r in caplog.records if r.levelname == "WARNING" and r.name != "cdm"] == [
         "Licence failed, using the 1 known key(s): Licence request failed"
     ]

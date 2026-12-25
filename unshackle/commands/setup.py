@@ -52,6 +52,16 @@ TOOLS: dict[str, dict[str, Any]] = {
         },
         "hint": "install the mkvtoolnix package (apt, dnf or pacman), or see https://mkvtoolnix.download/downloads.html",
     },
+    "aria2c": {
+        "version": "1.37.0",
+        "deps": ("aria2c",),
+        "bins": ("aria2c",),
+        "urls": {
+            "win32-x86_64": "https://github.com/aria2/aria2/releases/download/release-{v}/aria2-{v}-win-64bit-build1.zip",
+        },
+        "size": "2.4 MB",
+        "hint": "install the aria2 package (apt, dnf or pacman), or see https://github.com/aria2/aria2/releases",
+    },
     "shaka-packager": {
         "group": "DRM",
         "version": "2.6.1",

@@ -1,4 +1,4 @@
-"""The mux step of a title: a failed mkvmerge, the hybrid loop and the sidecar files."""
+"""The mux step of a title: a failed FFmpeg mux, the hybrid loop and the sidecar files."""
 
 import logging
 from copy import copy
@@ -19,7 +19,6 @@ from unshackle.core.placement import Placement
 from unshackle.core.run_plan import RunStopped
 from unshackle.core.titles import Movie
 from unshackle.core.tracks import Audio, Tracks, Video
-from unshackle.core.tracks import tracks as tracks_module
 
 
 @pytest.fixture(autouse=True)
@@ -72,43 +71,43 @@ def mux(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, script: str, *videos: V
         pytest.skip("needs a POSIX shell for the muxer stub")
     monkeypatch.setattr(config.directories, "temp", tmp_path)
     muxer = stub(tmp_path, "muxer", script)
-    monkeypatch.setattr(binaries, "MKVToolNix", muxer)
+    monkeypatch.setattr(binaries, "FFMPEG", muxer)
     monkeypatch.setattr(binaries, "MP4Box", muxer)
-    monkeypatch.setattr(tracks_module, "file_track_ids", lambda path: {"video": 0})
     run(tmp_path, *(videos or [video("v")]))
 
 
 def test_a_write_error_is_the_reason_of_the_stop(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    error = "The drive may be full. Exception details: No space left to write to"
+    error = "Error writing the muxed file: No space left to write to"
     with pytest.raises(RunStopped) as raised:
-        mux(tmp_path, monkeypatch, f"echo '#GUI#warning a minor thing'\necho '#GUI#error {error}'\nexit 2")
+        mux(tmp_path, monkeypatch, f"echo '{error}' >&2\nexit 2")
 
-    assert raised.value.reason == f"mkvmerge failed (exit 2): {error}"
-    assert [r.levelno for r in caplog.records if r.name == "dl" and r.levelno > logging.DEBUG] == [logging.WARNING]
+    assert raised.value.reason == f"FFmpeg failed (exit 2): {error}"
+    # the failure is reported once through RunStopped, not as a flood of ERROR logs
+    assert [r.levelno for r in caplog.records if r.name == "dl" and r.levelno >= logging.ERROR] == []
 
 
 def test_a_failure_with_no_error_line_names_the_exit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(RunStopped) as raised:
         mux(tmp_path, monkeypatch, "exit 2")
 
-    assert raised.value.reason == "mkvmerge failed (exit 2)"
+    assert raised.value.reason == "FFmpeg failed (exit 2)"
 
 
 def test_a_killed_muxer_stops_the_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(RunStopped) as raised:
         mux(tmp_path, monkeypatch, "kill -9 $$")
 
-    assert raised.value.reason == "mkvmerge failed (signal 9)"
+    assert raised.value.reason == "FFmpeg failed (signal 9)"
 
 
 @pytest.mark.parametrize(
     ("script", "stereo", "reason"),
     [
-        ("exit 0", False, "mkvmerge failed (exit 0): wrote no file"),
-        ("echo '#GUI#warning a minor thing'\nexit 1", False, "mkvmerge failed (exit 1): wrote no file"),
-        ("echo '#GUI#error a bad thing'\nexit 0", False, "mkvmerge failed (exit 0): a bad thing"),
+        ("exit 0", False, "FFmpeg failed (exit 0): wrote no file"),
+        ("echo 'warning: a minor thing' >&2\nexit 1", False, "FFmpeg failed (exit 1): wrote no file"),
+        ("echo 'error: a bad thing' >&2\nexit 0", False, "FFmpeg failed (exit 0): error: a bad thing"),
         ("exit 0", True, "MP4Box failed (exit 0): wrote no file"),
     ],
 )
@@ -129,8 +128,8 @@ def test_a_muxer_that_writes_no_file_stops_the_run(
 @pytest.mark.parametrize(
     ("uhd", "fhd", "reason"),
     [
-        (': > "${0%/*}/uhd.muxed.1.mkv"', "exit 0", "mkvmerge failed (exit 0): wrote no file"),
-        ("exit 0", "exit 2", "mkvmerge failed (exit 2)"),
+        (': > "${0%/*}/uhd.muxed.1.mkv"', "exit 0", "FFmpeg failed (exit 0): wrote no file"),
+        ("exit 0", "exit 2", "FFmpeg failed (exit 2)"),
     ],
     ids=["one-file-missing", "a-failing-exit-comes-first"],
 )
@@ -160,7 +159,7 @@ def test_the_stop_names_a_nearly_full_temp_volume_read_before_the_temp_files_go(
     with pytest.raises(RunStopped) as raised:
         mux(tmp_path, monkeypatch, "exit 2")
 
-    assert raised.value.reason == f"mkvmerge failed (exit 2), 38.0 MB free on {tmp_path}"
+    assert raised.value.reason == f"FFmpeg failed (exit 2), 38.0 MB free on {tmp_path}"
     assert seen == [True]
     assert not rpu.exists()
 

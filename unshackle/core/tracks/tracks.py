@@ -135,31 +135,32 @@ def select_videos(
     return selected
 
 
-def mkvmerge_tracks(path: Path) -> list[dict[str, Any]]:
-    """The tracks ``mkvmerge -J`` reports for a file, empty when it reads none."""
-    res = subprocess.run(
-        [str(binaries.MKVToolNix), "-J", str(path)], capture_output=True, text=True, encoding="utf-8", errors="replace"
-    )
-    return json.loads(res.stdout or "{}").get("tracks") or []
+def mkv_video_codec_id(path: Path) -> str | None:
+    """The CodecID of the first video track in a Matroska file, read from its raw bytes.
 
-
-def file_track_ids(path: Path) -> dict[str, int]:
-    """Return the mkvmerge ID of the first track of each type in a file. A TS file can hold its audio first."""
-    ids: dict[str, int] = {}
-    for track in mkvmerge_tracks(path):
-        ids.setdefault(track["type"], track["id"])
-    if not ids:
-        logging.getLogger("Tracks").debug(
-            f"mkvmerge found no tracks in {path.name}, so it is addressed as video 0, audio 1"
-        )
-    return ids or {"video": 0, "audio": 1}
+    ffprobe does not report the Matroska CodecID and mkvmerge may not be installed, so the
+    CodecID elements (ID 0x86) are scanned for: each is a 1-byte length and an ASCII name.
+    """
+    data = path.read_bytes()
+    pos = 0
+    while (pos := data.find(b"\x86", pos)) >= 0:
+        size = data[pos + 1 : pos + 2]
+        if size and 0x80 <= size[0] <= 0xFF:
+            try:
+                name = data[pos + 2 : pos + 2 + size[0] - 0x80].decode("ascii")
+            except UnicodeDecodeError:
+                name = ""
+            if re.fullmatch(r"V_[A-Z0-9/_]+", name):
+                return name
+        pos += 2
+    return None
 
 
 def remux_vvc(source: Path) -> Path:
-    """Remux an H.266 file to a temp Matroska file with FFmpeg, the one input mkvmerge keeps as VVC.
+    """Remux an H.266 file to a temp Matroska file with FFmpeg before the main mux.
 
-    mkvmerge stores VVC from an MP4 as V_QUICKTIME, and FFmpeg before 8.0 writes another codec ID. Both exit 0
-    with video no player decodes, so the codec ID FFmpeg wrote is checked.
+    FFmpeg before 8.0 writes a codec ID for VVC in Matroska that no player decodes, and it
+    exits 0 anyway, so the codec ID FFmpeg wrote is checked: it must be V_MPEGI/ISO/VVC.
     """
     if not binaries.FFMPEG:
         raise OSError('FFmpeg executable "ffmpeg" was not found but is required to mux H.266.')
@@ -168,26 +169,15 @@ def remux_vvc(source: Path) -> Path:
     cmd += ["-map_metadata", "-1", "-fflags", "+bitexact", "-c", "copy", output]
     run_step(
         cmd,
-        status="Remuxing H.266 for mkvmerge...",
+        status="Remuxing H.266 to Matroska...",
         output=output,
         label="ffmpeg H.266 remux",
     )
-    codec = next(
-        (t.get("properties", {}).get("codec_id") for t in mkvmerge_tracks(output) if t["type"] == "video"), None
-    )
+    codec = mkv_video_codec_id(output)
     if codec != "V_MPEGI/ISO/VVC":
         output.unlink(missing_ok=True)
         raise RuntimeError(f"FFmpeg wrote H.266 as {codec}, muxing H.266 needs FFmpeg 8.0 or later")
     return output
-
-
-def mkvmerge_value(text: str) -> str:
-    """``text``, with a space before it when it has the form of an option.
-
-    mkvmerge also obeys a general option, such as ``--gui-mode``, where it is the value of another option. The
-    next argument then takes its place, so it can become an input file.
-    """
-    return f" {text}" if re.fullmatch(r"-[a-zA-Z?]|--[a-z][\w-]*", text) else text
 
 
 MP4_AUDIO_GROUP = 1
@@ -198,6 +188,65 @@ MP4_UNSUPPORTED_SUBTITLES = (".ass", ".ssa")
 def mp4_track_count(moov: bytes | None) -> int:
     """How many tracks ``MP4Box -add`` takes from a file: each ``trak`` of its moov, or 1 for a file with none."""
     return sum(1 for kind, _, _ in children(moov or b"", 8) if kind == b"trak") or 1
+
+
+MKV_COLOUR_TO_FFMPEG = {
+    "--colour-primaries": "-color_primaries",
+    "--colour-transfer-characteristics": "-color_trc",
+    "--colour-matrix-coefficients": "-colorspace",
+}
+
+CICP_TO_FFMPEG_COLOUR = {
+    "-color_primaries": {1: "bt709", 9: "bt2020"},
+    "-color_trc": {1: "bt709", 16: "pq", 18: "hlg"},
+    "-colorspace": {1: "bt709", 9: "bt2020nc"},
+}
+
+
+def ffmpeg_colour_args(mkv_args: list[str]) -> list[str]:
+    """Translate mkvmerge's ``--colour-*`` args into FFmpeg's ``-color_*`` output options.
+
+    mkvmerge takes CICP numbers prefixed with a track id; FFmpeg takes named values applied to the
+    output video. Mastering-display and light-level metadata have no FFmpeg CLI equivalent and are
+    dropped, so HDR10 keeps its primaries/transfer/matrix but loses the ST 2086 mastering tags.
+    """
+    out: list[str] = []
+    for i in range(0, len(mkv_args) - 1, 2):
+        flag, value = mkv_args[i], mkv_args[i + 1]
+        ffmpeg_flag = MKV_COLOUR_TO_FFMPEG.get(flag)
+        if ffmpeg_flag is None:
+            continue
+        code = value.split(":", 1)[-1]
+        if not code.isdigit():
+            continue
+        name = CICP_TO_FFMPEG_COLOUR.get(ffmpeg_flag, {}).get(int(code))
+        if name:
+            out.extend([ffmpeg_flag, name])
+    return out
+
+
+def _wrap_bat_command(full_command: list[str], max_line: int = 8000) -> str:
+    """The FFmpeg command for a cmd.exe batch file, wrapped under the batch line limit.
+
+    cmd.exe reads a batch file one line at a time and truncates lines longer than ~8191
+    characters, so a single-line mux command for a title with many tracks is cut off mid-
+    command. Split the command at argument boundaries into lines under ``max_line`` chars
+    and join them with ``^`` (cmd's line continuation): cmd reassembles the lines into the
+    original command. Each argument is quoted as :func:`subprocess.list2cmdline` would, so
+    spaces inside an argument (e.g. a track title) survive the wrap.
+    """
+    lines: list[str] = []
+    current = ""
+    for arg in full_command:
+        part = subprocess.list2cmdline([arg])
+        if current and len(current) + 1 + len(part) > max_line:
+            lines.append(current)
+            current = part
+        else:
+            current = f"{current} {part}" if current else part
+    if current:
+        lines.append(current)
+    return " ^\r\n".join(lines)
 
 
 class Tracks:
@@ -987,7 +1036,10 @@ class Tracks:
             if returncode and not output_path.exists():
                 returncode = 2
             if config.sample and returncode == 0 and not stereo:
-                start, end = (seconds - sample_base for seconds in config.sample)
+                # Clamp the split start to 0 so a sample window beginning before the first
+                # kept segment cannot produce a negative (invalid) MP4Box -splitx bound.
+                start = max(0.0, config.sample[0] - sample_base)
+                end = config.sample[1] - sample_base
                 cut_path = output_path.with_suffix(".cut.mp4")
                 try:
                     run_step(
@@ -1131,28 +1183,110 @@ class Tracks:
                 ),
             )
 
-        if not binaries.MKVToolNix:
-            raise RuntimeError("MKVToolNix (mkvmerge) is required for muxing but was not found")
-
-        cl = [
-            str(binaries.MKVToolNix),
-            "--no-date",  # remove dates from the output for security
-        ]
+        if not binaries.FFMPEG:
+            raise RuntimeError("FFmpeg is required for muxing but was not found")
 
         sample_base = self.sample_base
 
-        def sample_sync(start: float) -> list[str]:
-            shift = round((start - sample_base) * 1000)
-            return ["--sync", f"-1:{shift}"] if config.sample and shift else []
+        def probe_source_start(track) -> float:
+            """The real start of a source file in seconds.
 
-        if config.sample:
-            start, end = (seconds - sample_base for seconds in config.sample)
-            cl.extend(["--split", f"parts:{start:.3f}s-{end:.3f}s"])
+            ffprobe ``format=start_time`` for container files; WebVTT/SRT fall back to the first
+            cue timestamp (ffprobe reports N/A for text subtitles); last resort the track's
+            relative ``sample_start``.
+            """
+            path = getattr(track, "path", None)
+            if path:
+                try:
+                    out = subprocess.run(
+                        [
+                            str(binaries.FFProbe),
+                            "-v",
+                            "error",
+                            "-show_entries",
+                            "format=start_time",
+                            "-of",
+                            "csv=p=0",
+                            str(path),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=30,
+                    )
+                    val = out.stdout.strip()
+                    if val and val != "N/A":
+                        return float(val)
+                except (OSError, ValueError, subprocess.TimeoutExpired):
+                    pass
+                try:
+                    text = path.read_text(encoding="utf-8", errors="replace")[:4096]
+                    m = re.search(r"([\d:.,]+)\s*-->", text)
+                    if m:
+                        secs = 0.0
+                        for part in m.group(1).replace(",", ".").split(":"):
+                            secs = secs * 60 + float(part)
+                        return secs
+                except (OSError, ValueError):
+                    pass
+            return getattr(track, "sample_start", 0.0)
 
-        if config.muxing.get("set_title", True):
-            cl.extend(["--title", mkvmerge_value(title)])
+        def sample_input_args(track) -> list[str]:
+            # Re-base each source so its main content starts at 0. FFmpeg's -itsoffset is an
+            # input option that shifts the input timestamps; a negative offset equal to the
+            # probed absolute start lands the content at 0 (output start = input start + offset).
+            if not config.sample:
+                return []
+            shift = -probe_source_start(track)
+            return ["-itsoffset", f"{shift:.3f}"] if shift else []
 
+        def content_length() -> float:
+            """The muxed content duration in seconds: the sample window, else the first probed track."""
+            if config.sample:
+                return config.sample[1] - config.sample[0]
+            for track in (*self.videos, *self.audio):
+                path = getattr(track, "path", None)
+                if path and path.exists():
+                    try:
+                        out = subprocess.run(
+                            [
+                                str(binaries.FFProbe),
+                                "-v",
+                                "error",
+                                "-show_entries",
+                                "format=duration",
+                                "-of",
+                                "csv=p=0",
+                                str(path),
+                            ],
+                            capture_output=True,
+                            text=True,
+                            encoding="utf-8",
+                            errors="replace",
+                            timeout=30,
+                        )
+                        val = out.stdout.strip()
+                        if val and val != "N/A":
+                            return float(val)
+                    except (OSError, ValueError, subprocess.TimeoutExpired):
+                        pass
+            return 0.0
+
+        # FFmpeg mux: all inputs first (-i, each preceded by its -itsoffset re-base for samples),
+        # then all output options (-map, -c, -metadata, -disposition, -r, -ss/-t), then the output file.
+        # FFmpeg rejects an output option placed between two inputs, so the three groups are built
+        # separately and concatenated once every input is known.
+        cl: list[str] = [str(binaries.FFMPEG), "-nostdin", "-y"]
+        inputs: list[str] = []
+        maps: list[str] = []
         cleaned: list[Path] = []
+        input_index = 0
+        chapter_input: int | None = None
+        v_out = a_out = s_out = 0
+        stream_meta: list[str] = []
+        total_length = content_length()
+
         for i, vt in enumerate(self.videos):
             if not vt.path or not vt.path.exists():
                 raise ValueError("Video Track must be downloaded before muxing...")
@@ -1172,57 +1306,40 @@ class Tracks:
                 source = remux_vvc(source)
                 cleaned.append(source)
 
-            ids = file_track_ids(source)
-            v = ids.get("video", 0)
-            video_args = [
-                "--language",
-                f"{v}:{vt.mux_language}",
-                "--default-track",
-                f"{v}:{is_default}",
-                "--original-flag",
-                f"{v}:{vt.is_original_lang}",
-                "--compression",
-                f"{v}:none",
-                *sample_sync(vt.sample_start),
-            ]
+            # One input per video track; -itsoffset re-bases it so a sample mux starts at 0.
+            inputs.extend([*sample_input_args(vt), "-i", str(source)])
+            vi = input_index
+            input_index += 1
+            maps.extend(["-map", f"{vi}:v?"])
 
-            # Add FPS fix if needed (typically for hybrid mode to prevent sync issues)
-            if hasattr(vt, "needs_duration_fix") and vt.needs_duration_fix and vt.fps:
-                video_args.extend(
-                    [
-                        "--default-duration",
-                        f"{v}:{FPS.exact(vt.fps)}p",
-                        "--fix-bitstream-timing-information",
-                        f"{v}:1",
-                    ]
-                )
+            # FFmpeg derives the codec config from the bitstream, so the Matroska track's
+            # language and the AAC AudioSpecificConfig (channels/sample-rate) match the real
+            # audio instead of mkvmerge's guess.
+            stream_meta.extend(["-metadata:s:v:%d" % v_out, f"language={vt.mux_language}"])
+            if is_default:
+                stream_meta.extend(["-disposition:v:%d" % v_out, "default"])
+            elif vt.is_original_lang:
+                stream_meta.extend(["-disposition:v:%d" % v_out, "original"])
+            v_out += 1
 
+            # FPS fix (hybrid mode): -r re-times the copied video to the manifest frame rate.
+            if getattr(vt, "needs_duration_fix", False) and vt.fps:
+                stream_meta.extend(["-r", str(FPS.exact(vt.fps))])
+
+            # HDR colour: mkvmerge's CICP args translate to FFmpeg's -color_* output options.
             if vt.codec == Video.Codec.VP9:
-                video_args.extend(vt.vp9_colour_args(v))
-            elif hasattr(vt, "range") and vt.range == Video.Range.HLG:
-                video_args.extend(
-                    [
-                        "--color-transfer-characteristics",
-                        f"{v}:18",  # ARIB STD-B67 (HLG)
-                    ]
-                )
+                stream_meta.extend(ffmpeg_colour_args(vt.vp9_colour_args(0)))
+            elif getattr(vt, "range", None) == Video.Range.HLG:
+                stream_meta.extend(["-color_trc", "hlg"])
 
-            a = ids.get("audio")
-            if vt.data.get("own_stream_only"):
-                video_args.append("--no-audio")
-            elif vt.data.get("audio_language") and a is not None:
-                video_args.extend(
-                    [
-                        "--language",
-                        f"{a}:{vt.data['audio_language']}",
-                        "--track-name",
-                        f"{a}:{vt.embedded_audio_name()}",
-                        "--original-flag",
-                        f"{a}:{vt.is_original_lang}",
-                    ]
-                )
-
-            cl.extend(video_args + ["(", str(source), ")"])
+            # Embedded audio on the video file, unless the track asked for video only.
+            if not vt.data.get("own_stream_only") and vt.data.get("audio_language"):
+                maps.extend(["-map", f"{vi}:a?"])
+                stream_meta.extend(["-metadata:s:a:%d" % a_out, f"language={vt.data['audio_language']}"])
+                stream_meta.extend(["-metadata:s:a:%d" % a_out, f"title={vt.embedded_audio_name()}"])
+                if vt.is_original_lang:
+                    stream_meta.extend(["-disposition:a:%d" % a_out, "original"])
+                a_out += 1
 
         for at in self.audio:
             if not at.path or not at.path.exists():
@@ -1232,29 +1349,26 @@ class Tracks:
                 audio_default = at is default_audio
             else:
                 audio_default = at.is_original_lang and (at is default_audio or not at.data.get("audio_variant"))
-            own_only = bool(at.data.get("own_stream_only"))
-            a = file_track_ids(at.path).get("audio", 0) if own_only else 0
-            cl.extend(
-                [
-                    "--track-name",
-                    f"{a}:{at.get_track_name() or ''}",
-                    "--language",
-                    f"{a}:{at.mux_language}",
-                    "--default-track",
-                    f"{a}:{audio_default}",
-                    "--visual-impaired-flag",
-                    f"{a}:{at.descriptive}",
-                    "--original-flag",
-                    f"{a}:{at.is_original_lang}",
-                    "--compression",
-                    f"{a}:none",
-                    *sample_sync(at.sample_start),
-                    *(["--no-video"] if own_only else []),
-                    "(",
-                    str(at.path),
-                    ")",
-                ]
-            )
+
+            # One input per audio track. FFmpeg copies the audio's real channel layout and sample
+            # rate into the Matroska AudioSpecificConfig, fixing mkvmerge's mono/22050 guess for
+            # stereo HE-AACv2 (the pt-BR bug). -map keeps every audio track for dual audio.
+            inputs.extend([*sample_input_args(at), "-i", str(at.path)])
+            ai = input_index
+            input_index += 1
+            maps.extend(["-map", f"{ai}:a?"])
+
+            stream_meta.extend(["-metadata:s:a:%d" % a_out, f"language={at.mux_language}"])
+            name = at.get_track_name()
+            if name:
+                stream_meta.extend(["-metadata:s:a:%d" % a_out, f"title={name}"])
+            if audio_default:
+                stream_meta.extend(["-disposition:a:%d" % a_out, "default"])
+            elif at.is_original_lang:
+                stream_meta.extend(["-disposition:a:%d" % a_out, "original"])
+            elif at.descriptive:
+                stream_meta.extend(["-disposition:a:%d" % a_out, "visual_impaired"])
+            a_out += 1
 
         if subtitles:
             subtitle_defaults = default_flags(subtitles)
@@ -1262,56 +1376,51 @@ class Tracks:
                 if not st.path or not st.path.exists():
                     raise ValueError("Text Track must be downloaded before muxing...")
                 events.emit(events.Types.TRACK_MULTIPLEX, track=st)
-                cl.extend(
-                    [
-                        "--track-name",
-                        f"0:{st.get_track_name() or ''}",
-                        "--language",
-                        f"0:{st.mux_language}",
-                        "--sub-charset",
-                        "0:UTF-8",
-                        "--forced-track",
-                        f"0:{st.forced}",
-                        "--default-track",
-                        f"0:{subtitle_defaults[i]}",
-                        "--hearing-impaired-flag",
-                        f"0:{st.kind == 'sdh'}",
-                        "--original-flag",
-                        f"0:{st.is_original_lang}",
-                        "--compression",
-                        "0:none",
-                        *sample_sync(st.sample_start),
-                        "(",
-                        str(st.path),
-                        ")",
-                    ]
-                )
+
+                # One input per subtitle track; FFmpeg copies text subtitles (SRT/ASS/WebVTT)
+                # into Matroska without re-encoding. UTF-8 is FFmpeg's default, so no charset flag.
+                inputs.extend([*sample_input_args(st), "-i", str(st.path)])
+                si = input_index
+                input_index += 1
+                maps.extend(["-map", f"{si}:s?"])
+
+                stream_meta.extend(["-metadata:s:s:%d" % s_out, f"language={st.mux_language}"])
+                name = st.get_track_name()
+                if name:
+                    stream_meta.extend(["-metadata:s:s:%d" % s_out, f"title={name}"])
+                if subtitle_defaults[i]:
+                    stream_meta.extend(["-disposition:s:%d" % s_out, "default"])
+                elif st.forced:
+                    stream_meta.extend(["-disposition:s:%d" % s_out, "forced"])
+                elif st.kind == "sdh":
+                    stream_meta.extend(["-disposition:s:%d" % s_out, "hearing_impaired"])
+                elif st.is_original_lang:
+                    stream_meta.extend(["-disposition:s:%d" % s_out, "original"])
+                s_out += 1
 
         if self.chapters:
             chapters_path = config.directories.temp / config.filenames.chapters.format(
                 title=sanitize_filename(title), random=f"{self.chapters.id}_{os.getpid()}_{threading.get_ident()}"
             )
-            self.chapters.dump(chapters_path, fallback_name=config.chapter_fallback_name)
+            # A sample mux re-bases the tracks to the sample window, so the chapters must sit on the
+            # same timeline: window() shifts them by -sample_base and keeps those inside the window,
+            # the FFmpeg form of mkvmerge's --chapter-sync. ffmetadata() then writes the last chapter
+            # ending at the content length. -map_chapters pulls them into the Matroska output.
+            chapters = self.chapters
             if config.sample and sample_base:
-                cl.extend(["--chapter-sync", str(round(-sample_base * 1000))])
-            cl.extend(["--chapter-charset", "UTF-8", "--chapters", str(chapters_path)])
+                chapters = self.chapters.window(sample_base, total_length, config.chapter_fallback_name)
+            chapters_path.write_text(chapters.ffmetadata(total_length), encoding="utf-8", newline="\n")
+            inputs.extend(["-f", "ffmetadata", "-i", str(chapters_path)])
+            chapter_input = input_index
+            input_index += 1
         else:
             chapters_path = None
 
-        for attachment in self.attachments:
-            if not attachment.path or not attachment.path.exists():
-                raise ValueError("Attachment File was not found...")
-            cl.extend(
-                [
-                    "--attachment-description",
-                    mkvmerge_value(attachment.description or ""),
-                    "--attachment-mime-type",
-                    mkvmerge_value(attachment.mime_type),
-                    "--attachment-name",
-                    mkvmerge_value(attachment.name),
-                    "--attach-file",
-                    str(attachment.path.resolve()),
-                ]
+        if self.attachments:
+            # FFmpeg's Matroska muxer has no CLI attachment option, so attachments (fonts / posters)
+            # are dropped rather than failing the mux; Jellyfin can serve them separately.
+            logging.getLogger("Tracks").warning(
+                "FFmpeg mux drops %d attachment(s): Matroska attachments need mkvmerge", len(self.attachments)
             )
 
         if output_path is None:
@@ -1329,7 +1438,23 @@ class Tracks:
         if not output_path:
             raise ValueError("No tracks provided, at least one track must be provided.")
 
-        full_command = [*cl, "--output", str(output_path), "--gui-mode"]
+        # Assemble: inputs, then output options, then the output file. FFmpeg requires every -map
+        # and other output option to follow all the -i inputs, so the three groups stay separate.
+        # -f matroska pins the muxer: FFmpeg does not infer it from a .mks or .mka output name.
+        full_command = [
+            *cl,
+            *inputs,
+            *maps,
+            "-c",
+            "copy",
+            "-f",
+            "matroska",
+            *(["-map_chapters", str(chapter_input)] if chapter_input is not None else []),
+            *(["-metadata", f"title={title}"] if config.muxing.get("set_title", True) else []),
+            *stream_meta,
+            *(["-ss", "0", "-t", f"{config.sample[1] - config.sample[0]:.3f}"] if config.sample else []),
+            str(output_path),
+        ]
 
         log_event(
             "mux_start",
@@ -1338,7 +1463,7 @@ class Tracks:
             context={
                 "title": title,
                 "output_path": str(output_path),
-                "muxer": str(binaries.MKVToolNix),
+                "muxer": str(binaries.FFMPEG),
                 "command": full_command,
                 "video_count": len(self.videos),
                 "audio_count": len(self.audio),
@@ -1358,25 +1483,54 @@ class Tracks:
             },
         )
 
+        # Windows' CreateProcess caps the command line at 32767 chars; a title with many
+        # subtitle/audio tracks can exceed it (WinError 206, "filename or extension too long").
+        # Indirect through a batch file so CreateProcess only sees a short line; chcp 65001 keeps
+        # non-ASCII track titles intact when cmd decodes the file. cmd.exe truncates a batch
+        # file's lines at ~8191 chars, so the command is wrapped across lines at argument
+        # boundaries (joined by ^, cmd's line continuation) — every line stays under that limit.
+        bat_path: Path | None = None
+        popen_command: list[str] = full_command
+        if len(subprocess.list2cmdline(full_command)) > 30000:
+            bat_path = config.directories.temp / f"mux_{os.getpid()}_{threading.get_ident()}.bat"
+            bat_path.write_text(
+                "@echo off\r\nchcp 65001 >nul\r\n" + _wrap_bat_command(full_command) + "\r\n",
+                encoding="utf-8",
+            )
+            popen_command = ["cmd", "/c", str(bat_path)]
+
         try:
-            # mkvmerge reads each argument that starts with "@" as an options file, also the value of an option
-            if any(arg.startswith("@") for arg in full_command[1:]):
-                options_path = config.directories.temp / f"mkvmerge_{os.getpid()}_{threading.get_ident()}.json"
-                cleaned.append(options_path)
-                options_path.write_text(json.dumps(full_command[1:]), encoding="utf-8")
-                full_command = [full_command[0], f"@{options_path}"]
             errors = []
             warnings = []
             mux_start_time = time.monotonic()
-            p = subprocess.Popen(full_command, text=True, encoding="utf-8", errors="replace", stdout=subprocess.PIPE)
-            assert p.stdout is not None
-            for line in iter(p.stdout.readline, ""):
-                if line.startswith("#GUI#error") or line.startswith("#GUI#warning"):
+            # FFmpeg reports progress and diagnostics on stderr; it has no mkvmerge --gui-mode.
+            p = subprocess.Popen(
+                popen_command,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+            assert p.stderr is not None
+            for line in iter(p.stderr.readline, ""):
+                line = line.strip()
+                if not line:
+                    continue
+                low = line.lower()
+                if progress and total_length and "time=" in line:
+                    # FFmpeg stats carry "time=HH:MM:SS.cs"; turn elapsed time into a percentage.
+                    if match := re.search(r"time=(\d+):(\d+):(\d+)(?:\.(\d+))?", line):
+                        hours, minutes, seconds, frac = match.groups()
+                        elapsed = int(hours) * 3600 + int(minutes) * 60 + int(seconds)
+                        if frac:
+                            elapsed += int(frac) / (10 ** len(frac))
+                        if total_length > 0:
+                            progress(total=100, completed=min(100, round(elapsed / total_length * 100)))
+                if "error" in low:
                     errors.append(line)
-                    if line.startswith("#GUI#warning"):
-                        warnings.append(line.strip())
-                if progress and "progress" in line:
-                    progress(total=100, completed=int(line.strip()[14:-1]))
+                elif "warning" in low:
+                    warnings.append(line)
 
             returncode = p.wait()
             mux_duration_ms = round((time.monotonic() - mux_start_time) * 1000, 1)
@@ -1386,7 +1540,7 @@ class Tracks:
                 log_event(
                     "mux_failed",
                     level="ERROR",
-                    message=f"mkvmerge exited with code {returncode}",
+                    message=f"FFmpeg exited with code {returncode}",
                     context={
                         "returncode": returncode,
                         "output_path": str(output_path),
@@ -1415,6 +1569,8 @@ class Tracks:
 
             return output_path, returncode, errors
         finally:
+            if bat_path:
+                bat_path.unlink(missing_ok=True)
             if chapters_path:
                 chapters_path.unlink()
             for path in cleaned:

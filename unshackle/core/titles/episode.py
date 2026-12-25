@@ -162,12 +162,13 @@ class Episode(Title):
         context["part"] = self.part if include_part and self.part is not None else ""
         context["absolute"] = f"{self.absolute:03}" if self.absolute is not None else ""
         if self.air_date:
-            # daily/sports: air date replaces SxxExx
             disp = self.air_date_display()
-            context["season"] = disp
-            context["episode"] = ""
-            context["season_episode"] = disp
-            context["year"] = ""  # air date is the sole date in the file; folders keep the year
+            if self.daily or self.sport:
+                # daily/sports: air date replaces SxxExx; regular series keep SxxExx (Jellyfin rule)
+                context["season"] = disp
+                context["episode"] = ""
+                context["season_episode"] = disp
+                context["year"] = ""  # air date is the sole date in the file; folders keep the year
             if self.template_kind() == "sports":
                 context["date"] = disp
             else:
@@ -188,8 +189,8 @@ class Episode(Title):
         return str(self.air_date)
 
     def folder_season(self) -> str:
-        """Season folder label: air year when the air date parsed to a date, else SxxExx-style season."""
-        if isinstance(self.air_date, date):
+        """Season folder label: Sxx for a regular series, air year for daily/sports content."""
+        if (self.daily or self.sport) and isinstance(self.air_date, date):
             return f"{self.air_date.year:04}"
         return f"S{self.season:02}"
 
@@ -301,11 +302,13 @@ class Series(SortedKeyList, ABC):
                 )
                 for episode in self:
                     if episode.season == season:
-                        label = (
-                            episode.air_date_display()
-                            if episode.air_date
-                            else str(episode.number).zfill(len(str(episodes)))
-                        ) + episode.part_label()
+                        if episode.air_date and (episode.daily or episode.sport):
+                            label = episode.air_date_display()
+                        else:
+                            # regular series: the official platform numbering SxxExx
+                            # (Jellyfin rule), same as the file names
+                            label = f"S{episode.season:02}E{episode.number:02}"
+                        label += episode.part_label()
                         if episode.name:
                             season_tree.add(f"[bold]{label}.[/] [bright_black]{episode.name}")
                         elif episode.air_date:

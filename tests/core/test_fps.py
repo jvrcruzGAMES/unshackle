@@ -44,13 +44,14 @@ def test_exact_keeps_ntsc_rates(fps: float, expected: str) -> None:
     assert str(FPS.exact(fps)) == expected
 
 
-@pytest.mark.parametrize(("fps", "expected"), [("24000/1001", "0:24000/1001p"), ("24000/0", None)])
+@pytest.mark.parametrize(("fps", "expected"), [("24000/1001", "24000/1001"), (None, None)])
 def test_mux_default_duration_follows_the_rate(
-    fps: str, expected: str | None, tmp_path: Path, mux_args: Callable[..., list[str]]
+    fps: str | None, expected: str | None, tmp_path: Path, mux_args: Callable[..., list[str]]
 ) -> None:
     video = Video(id_="v1", url="https://example.test/v", codec=Video.Codec.HEVC, language="en", fps=fps)
     video.needs_duration_fix = True
     video.path = tmp_path / "v.hevc"
     video.path.write_bytes(b"\x00" * 16)
     args = mux_args(Tracks(video))
-    assert dict(zip(args, args[1:], strict=False)).get("--default-duration") == expected
+    # FFmpeg re-times a copied video with -r (the frame rate), not mkvmerge's --default-duration.
+    assert dict(zip(args, args[1:], strict=False)).get("-r") == expected
