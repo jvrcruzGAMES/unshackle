@@ -78,8 +78,15 @@ class Main(Commands):
 @click.command(cls=Main, invoke_without_command=True, context_settings=context_settings)
 @click.option("-v", "--version", is_flag=True, default=False, help="Print version information.")
 @click.option("-d", "--debug", is_flag=True, default=False, help="Enable DEBUG level logs and JSON debug logging.")
+@click.option(
+    "--daemon",
+    type=str,
+    default=None,
+    metavar="URL",
+    help="Run the command remotely via an Unshackle daemon (HTTP+WS).",
+)
 @click.pass_context
-def main(ctx: click.Context, version: bool, debug: bool) -> None:
+def main(ctx: click.Context, version: bool, debug: bool, daemon: str | None) -> None:
     """unshackle: Modular Movie, TV, and Music Archival Software."""
     debug_logging_enabled = debug or config.debug
 

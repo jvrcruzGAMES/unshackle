@@ -275,6 +275,14 @@ diff_cli_challenge.py
 extract_cli_pssh.py
 verify_geo_region.py
 verify_mcp_path.py
+_diag_*.py
+_probe_*.py
+_test_*.py
+_twojob_server.py
+tela_login_body.json
+test_login.ps1
+tela_upload.ps1
+/cookies/
 
 # per-user config and credential files (may contain secrets - not for GitHub)
 *cookies*.json

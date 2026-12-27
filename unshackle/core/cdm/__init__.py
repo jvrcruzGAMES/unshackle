@@ -12,10 +12,12 @@ from __future__ import annotations
 from typing import Any
 
 from .detect import is_playready_cdm, is_remote_cdm, is_widevine_cdm
+from .device_type import derive_device_type
 
 __all__ = [
     "DecryptLabsRemoteCDM",
     "CustomRemoteCDM",
+    "derive_device_type",
     "load_cdm",
     "is_remote_cdm",
     "is_playready_cdm",

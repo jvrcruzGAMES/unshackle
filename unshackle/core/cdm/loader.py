@@ -80,6 +80,15 @@ def find_device(name: str, app_config: Any = None) -> Device | None:
     path = directories.wvds / f"{name}.wvd"
     if path.is_file():
         return Device("widevine", path)
+    # The same name in a subfolder of either device folder; the root files above win.
+    for base, suffix, system in (
+        (directories.prds, ".prd", "playready"),
+        (directories.wvds, ".prd", "playready"),
+        (directories.wvds, ".wvd", "widevine"),
+    ):
+        for path in base.rglob(f"*{suffix}"):
+            if path.is_file() and path.stem == name:
+                return Device(system, path)
     from unshackle.core.plugins import plugins
 
     for plugin in plugins().values():

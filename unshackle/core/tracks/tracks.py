@@ -331,7 +331,9 @@ def _chunked_ffmpeg_commands(
         for _g_inputs, _g_maps, g_meta in groups:
             cmd += g_meta
         if sample_duration is not None:
-            cmd += ["-ss", "0", "-t", f"{sample_duration:.3f}"]
+            # No -ss: an output -ss shifts the timeline instead of re-basing it to 0
+            # (see mux()). -itsoffset per input + -t re-bases the sample to 0.
+            cmd += ["-t", f"{sample_duration:.3f}"]
         cmd += [str(out)]
         return cmd
 
@@ -1348,19 +1350,15 @@ class Tracks:
                     pass
             return getattr(track, "sample_start", 0.0)
 
+        # No preroll trim (round 5): the mux keeps the full downloaded content — a plain
+        # decrypt+remux with no window, no -ss/-t cutting and no timeline re-base.
         def sample_input_args(track) -> list[str]:
-            # Re-base each source so its main content starts at 0. FFmpeg's -itsoffset is an
-            # input option that shifts the input timestamps; a negative offset equal to the
-            # probed absolute start lands the content at 0 (output start = input start + offset).
-            if not config.sample:
-                return []
-            shift = -probe_source_start(track)
-            return ["-itsoffset", f"{shift:.3f}"] if shift else []
+            # Full-length mux: no per-stream input options are needed; every stream keeps
+            # the full downloaded timeline.
+            return []
 
         def content_length() -> float:
-            """The muxed content duration in seconds: the sample window, else the first probed track."""
-            if config.sample:
-                return config.sample[1] - config.sample[0]
+            """The muxed content duration in seconds: the first probed track."""
             for track in (*self.videos, *self.audio):
                 path = getattr(track, "path", None)
                 if path and path.exists():
@@ -1389,10 +1387,10 @@ class Tracks:
                         pass
             return 0.0
 
-        # FFmpeg mux: all inputs first (-i, each preceded by its -itsoffset re-base for samples),
-        # then all output options (-map, -c, -metadata, -disposition, -r, -ss/-t), then the output file.
-        # FFmpeg rejects an output option placed between two inputs, so the three groups are built
-        # separately and concatenated once every input is known.
+        # FFmpeg mux: all inputs first (-i), then all output options (-map, -c, -metadata,
+        # -disposition, -r), then the output file. FFmpeg rejects an output option placed
+        # between two inputs, so the groups are built separately and concatenated once every
+        # input is known. Full-length decrypt+remux: no trim window, no re-base.
         cl: list[str] = [str(binaries.FFMPEG), "-nostdin", "-y"]
         inputs: list[str] = []
         maps: list[str] = []
@@ -1422,7 +1420,7 @@ class Tracks:
                 source = remux_vvc(source)
                 cleaned.append(source)
 
-            # One input per video track; -itsoffset re-bases it so a sample mux starts at 0.
+            # One input per video track; full-length, no re-base.
             inputs.extend([*sample_input_args(vt), "-i", str(source)])
             vi = input_index
             input_index += 1
@@ -1584,7 +1582,6 @@ class Tracks:
             *(["-map_chapters", str(chapter_input)] if chapter_input is not None else []),
             *(["-metadata", f"title={title}"] if config.muxing.get("set_title", True) else []),
             *stream_meta,
-            *(["-ss", "0", "-t", f"{config.sample[1] - config.sample[0]:.3f}"] if config.sample else []),
             str(output_path),
         ]
 

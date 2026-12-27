@@ -21,6 +21,7 @@ from pywidevine.device import DeviceTypes
 from pywidevine.key import Key
 from requests import RequestException
 
+from unshackle.core.cdm.device_type import ANDROID, device_type_from_string
 from unshackle.core.cdm.loader import system_of
 from unshackle.core.secret_session import SecretSession
 
@@ -114,8 +115,8 @@ class HttpCdm(ABC):
         self._http_session.headers.update({"Content-Type": "application/json", **headers})
 
     def get_device_type_enum(self, device_type: str) -> DeviceTypes:
-        """Convert device type string to enum for compatibility."""
-        return DeviceTypes.ANDROID if device_type.upper() == "ANDROID" else DeviceTypes.CHROME
+        """Convert a device type string to an enum through the shared derivation in ``device_type``."""
+        return DeviceTypes.ANDROID if device_type_from_string(device_type) == ANDROID else DeviceTypes.CHROME
 
     @property
     def is_playready(self) -> bool:

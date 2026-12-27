@@ -49,7 +49,12 @@ from unshackle.core.drm.verify import decrypt_track
 from unshackle.core.events import events
 from unshackle.core.manifests.dash import PeriodRebase, mdhd_timescale, missing_language, rebase_webvtt_files
 from unshackle.core.manifests.hls_keys import KeySpan, ReadInit, identity_sample_aes, key_spans, keyformat
-from unshackle.core.manifests.ism_init import BitReader, read_hevc_sps_size, remove_emulation_prevention
+from unshackle.core.manifests.ism_init import (
+    BitReader,
+    read_hevc_sps_size,
+    remove_emulation_prevention,
+    synthesize_aac_codec_private_data,
+)
 from unshackle.core.manifests.segment_pipeline import (
     append_segment,
     check_decrypted,
@@ -86,6 +91,206 @@ def append_packed_audio(dst: BinaryIO, segment_file: Path) -> None:
     with open(segment_file, "rb") as src:
         src.seek(leading_id3(segment_file))
         shutil.copyfileobj(src, dst, 1024 * 1024)
+
+
+def _descriptor(buf: bytes) -> tuple[int, bytes, int] | None:
+    """Parse one ISO descriptor: (tag, body, bytes consumed). Expanded lengths (0x80 continuation) are handled."""
+    if len(buf) < 2:
+        return None
+    tag = buf[0]
+    length = 0
+    i = 1
+    while i < len(buf) and buf[i] & 0x80:
+        length = (length << 7) | (buf[i] & 0x7F)
+        i += 1
+    if i >= len(buf):
+        return None
+    length = (length << 7) | buf[i]
+    i += 1
+    return tag, buf[i : i + length], i + length
+
+
+def _encode_descriptor(tag: int, body: bytes) -> bytes:
+    """Serialize one ISO descriptor with a compact length, expanded past 127 bytes."""
+    length = len(body)
+    out = bytearray((tag,))
+    if length >= 128:
+        parts = bytearray()
+        while length:
+            parts.insert(0, length & 0x7F)
+            length >>= 7
+        for i in range(len(parts) - 1):
+            parts[i] |= 0x80
+        out += parts
+    else:
+        out.append(length)
+    out += body
+    return bytes(out)
+
+
+def _rewrite_esds(payload: bytes, asc: bytes) -> bytes | None:
+    """Swap the DecoderSpecificInfo AudioSpecificConfig inside an esds descriptor chain."""
+    es = _descriptor(payload)
+    if es is None or es[0] != 0x03:  # ES_Descriptor
+        return None
+    _, es_body, _ = es
+    head, rest = es_body[:3], es_body[3:]  # ES_ID (16 bits) + stream priority/flags (8 bits)
+    new_rest = bytearray()
+    patched = False
+    pos = 0
+    while pos < len(rest):
+        d = _descriptor(rest[pos:])
+        if d is None:
+            break
+        tag, body, consumed = d
+        if tag == 0x04 and not patched:  # DecoderConfigDescriptor
+            # 13 fixed bytes (object type, stream type, buffer size, two bitrates),
+            # then DecoderSpecificInfo and whatever follows it
+            dsi = _descriptor(body[13:])
+            tail = body[13 + dsi[2] :] if dsi else b""
+            new_body = body[:13] + _encode_descriptor(0x05, asc) + tail
+            new_rest += _encode_descriptor(tag, new_body)
+            patched = True
+        else:
+            new_rest += _encode_descriptor(tag, body)
+        pos += consumed
+    if not patched:
+        return None
+    return _encode_descriptor(0x03, head + bytes(new_rest))
+
+
+# Child-box offsets for the containers an audio init segment walks: moov/trak/mdia/minf/stbl
+# start their children right after the 8-byte header, stsd is a FullBox (version/flags +
+# entry count) and mp4a carries the 28-byte AudioSampleEntry fixed header first.
+_AAC_CHILD_OFFSET = {b"moov": 0, b"trak": 0, b"mdia": 0, b"minf": 0, b"stbl": 0, b"stsd": 8, b"mp4a": 28}
+
+
+def _patch_aac_box(buf: bytes, state: dict[str, bytes | None]) -> bytes:
+    """Patch one box and its descendants, returning the patched bytes with sizes fixed up."""
+    if len(buf) < 8:
+        return buf
+    size = int.from_bytes(buf[:4], "big")
+    btype = buf[4:8]
+    body = buf[8:]
+    if size != len(buf):  # 64-bit size or a declared size the walk cannot follow; leave it alone
+        return buf
+    if btype == b"mp4a" and len(body) >= 28:
+        # AudioSampleEntry: channelcount at body offset 16, samplerate (16.16 fixed) at 24
+        channels = int.from_bytes(body[16:18], "big")
+        rate = int.from_bytes(body[24:28], "big") >> 16
+        if channels and rate:
+            state["asc"] = synthesize_aac_codec_private_data("AACH", rate, channels)
+    if btype == b"esds" and state["asc"]:
+        vf, payload = body[:4], body[4:]  # FullBox version/flags, then the descriptor chain
+        rewritten = _rewrite_esds(payload, state["asc"])
+        if rewritten is not None:
+            body = vf + rewritten
+    offset = _AAC_CHILD_OFFSET.get(btype)
+    if offset is not None:
+        children = bytearray(body[:offset])  # keep the FullBox header / fixed entry header
+        pos = offset
+        while pos + 8 <= len(body):
+            csize = int.from_bytes(body[pos : pos + 4], "big")
+            if csize < 8:
+                break
+            children += _patch_aac_box(body[pos : pos + csize], state)
+            pos += csize
+        if pos < len(body):  # keep any trailing bytes the box walk did not consume
+            children += body[pos:]
+        body = bytes(children)
+    return (8 + len(body)).to_bytes(4, "big") + btype + body
+
+
+def patch_heaac_asc(init_content: bytes) -> bytes:
+    """Signal HE-AAC in an init segment whose AAC AudioSpecificConfig declares plain AAC-LC.
+
+    Apple's CENC init declares AOT 2 (AAC-LC) even when the renditions are HE-AAC
+    (CODECS mp4a.40.5, or mp4a.40.29 for HE-AACv2/PS): the bitstream carries an
+    AAC-LC core plus implicit SBR, so a decoder sized by the LC config reads about
+    half the real duration. The esds AudioSpecificConfig is rewritten to the HE-AAC
+    config ism_init synthesizes for "AACH" (AOT 5 SBR, extension sampling frequency
+    at twice the core rate); PS streams keep the same SBR signalling, the parametric
+    extension decodes on top of it. Boxes that do not parse are left untouched.
+    """
+    state: dict[str, bytes | None] = {"asc": None}
+    out = bytearray()
+    pos = 0
+    n = len(init_content)
+    while pos + 8 <= n:
+        size = int.from_bytes(init_content[pos : pos + 4], "big")
+        if size < 8:
+            break
+        out += _patch_aac_box(init_content[pos : pos + size], state)
+        pos += size
+    if pos < n:
+        out += init_content[pos:]
+    return bytes(out)
+
+
+def fix_heaac_audio_timestamps(path: Path) -> None:
+    """Re-base an HE-AAC audio track's container timestamps to the real HE-AAC frame length.
+
+    ``patch_heaac_asc`` fixes the decoder side (the init's ASC signals HE-AAC), but Apple's
+    segments still stamp each AAC sample at the AAC-LC frame size: an implicit-SBR frame
+    outputs 2048 samples at twice the core rate while an AAC-LC frame is 1024 samples, so the
+    stts/mdhd/mvhd/elst durations come out at half the real audio length and the track ends
+    halfway through the video (audio drops out on seek). This doubles every stts sample delta
+    equal to 1024 to 2048 and rewrites the mdhd/mvhd/elst durations to the new stts total, so
+    the container timeline matches the decoded audio. Deltas that are not 1024 (already-HE-AAC
+    2048 frames, gap outliers) are left untouched. A file with no stts box (fragmented, or
+    non-audio) is left as-is.
+    """
+    data = bytearray(path.read_bytes())
+    containers = {b"moov", b"moof", b"traf", b"trak", b"mdia", b"minf", b"stbl", b"mvex", b"edts"}
+
+    def find(box_type: bytes, start: int = 0, end: int | None = None) -> int | None:
+        """Depth-first search for the first box_type; returns its body offset or None."""
+        if end is None:
+            end = len(data)
+        pos = start
+        while pos + 8 <= end:
+            size = int.from_bytes(data[pos : pos + 4], "big")
+            if size == 1 and pos + 16 <= end:  # 64-bit largesize
+                size = int.from_bytes(data[pos + 8 : pos + 16], "big")
+            if size < 8 or pos + size > end:
+                break
+            btype = bytes(data[pos + 4 : pos + 8])
+            if btype == box_type:
+                return pos + 8
+            if btype in containers and (found := find(box_type, pos + 8, pos + size)):
+                return found
+            pos += size
+        return None
+
+    stts = find(b"stts")
+    if stts is None:
+        return  # fragmented or non-audio track: nothing to re-base
+    count = int.from_bytes(data[stts + 4 : stts + 8], "big")
+    total = 0
+    for i in range(count):
+        off = stts + 8 + i * 8
+        cnt = int.from_bytes(data[off : off + 4], "big")
+        delta = int.from_bytes(data[off + 4 : off + 8], "big")
+        new_delta = delta * 2 if delta == 1024 else delta
+        data[off : off + 8] = cnt.to_bytes(4, "big") + new_delta.to_bytes(4, "big")
+        total += cnt * new_delta
+
+    # mdhd / mvhd: v0 duration is 4 bytes at body+16, v1 is 8 bytes at body+24.
+    # elst: entry 0's segment_duration is 4 bytes (v0) or 8 bytes (v1) at body+8.
+    for box_type in (b"mdhd", b"mvhd", b"elst"):
+        body = find(box_type)
+        if body is None:
+            continue
+        ver = data[body]
+        if box_type == b"elst":
+            width = 8 if ver == 1 else 4
+            data[body + 8 : body + 8 + width] = total.to_bytes(width, "big")
+        elif ver == 1:
+            data[body + 24 : body + 32] = total.to_bytes(8, "big")
+        else:
+            data[body + 16 : body + 20] = total.to_bytes(4, "big")
+
+    path.write_bytes(bytes(data))
 
 
 class HLS:
@@ -215,12 +420,27 @@ class HLS:
             )
         return candidates[0][1]
 
-    def to_tracks(self, language: str | Language | None) -> Tracks:
+    @staticmethod
+    def is_heaac_codec(token: str) -> bool:
+        """
+        True when an AAC CODECS token names an HE-AAC profile.
+
+        ``mp4a.40.N`` carries the MPEG-4 Audio Object Type as ``N``: 5 is SBR (HE-AAC)
+        and 29 is PS (HE-AACv2). ``Audio.Codec.from_mime`` collapses every ``mp4a`` to a
+        single AAC codec, so the profile has to be read off the raw token.
+        """
+        parts = token.strip().lower().split(".")
+        return len(parts) >= 3 and parts[0] == "mp4a" and parts[-1] in ("5", "29")
+
+    def to_tracks(self, language: str | Language | None, *, cut_preroll: bool = False) -> Tracks:
         """
         Convert a Variant Playlist M3U(8) document to Video, Audio and Subtitle Track objects.
 
         Parameters:
             language: Language you expect the Primary Track to be in.
+            cut_preroll: Drop the pre-roll segment(s) the master's ``EXT-X-SESSION-DATA`` registers (the
+                ``com.apple.hls.pre-roll.*`` ad slot) from every A/V track, so the file starts at the feature
+                instead of carrying the pre-roll on the container timeline. Off by default.
 
         All Track objects' URL will be to another M3U(8) document. However, these documents
         will be Invariant Playlists and contain the list of segments URIs among other metadata.
@@ -234,6 +454,7 @@ class HLS:
         session_drm = HLS.get_all_drm(session_keys)
 
         audio_codecs_by_group_id: dict[str, list[tuple[str, Audio.Codec]]] = {}
+        audio_heaac_by_group_id: set[str] = set()
         for playlist in sorted(self.manifest.playlists, key=lambda p: p.stream_info.bandwidth or 0, reverse=True):
             audio_group = playlist.stream_info.audio
             if not (audio_group and playlist.stream_info.codecs):
@@ -242,6 +463,8 @@ class HLS:
             seen = {mime for mime, _ in known}
             for token in playlist.stream_info.codecs.split(","):
                 mime = token.strip().split(".")[0].lower()
+                if mime == "mp4a" and HLS.is_heaac_codec(token):
+                    audio_heaac_by_group_id.add(audio_group)
                 if mime in seen:
                     continue
                 try:
@@ -351,9 +574,20 @@ class HLS:
 
             joc = 0
             atmos = False
+            heaac = False
             track_type: type[Audio] | type[Subtitle]
             if media.type == "AUDIO":
                 track_type = Audio
+                # Prefer the rendition's own CODECS attribute (when EXT-X-MEDIA carries one) so a
+                # group mixing AAC-LC and HE-AAC renditions patches only the HE-AAC ones; an AAC-LC
+                # rendition force-patched to HE-AAC would run 2x long and desync. Fall back to the
+                # group-level flag when the rendition exposes no CODECS.
+                rend_codecs = str(media.extras.get("codecs") or "").strip()
+                heaac = (
+                    any(HLS.is_heaac_codec(token) for token in rend_codecs.split(","))
+                    if rend_codecs
+                    else media.group_id in audio_heaac_by_group_id
+                )
                 # BIT-DEPTH and SAMPLE-RATE (RFC 8216bis), which the m3u8 library keeps in extras
                 resolution = {
                     k: int(v) for k in ("bit_depth", "sample_rate") if str(v := media.extras.get(k, "")).isdecimal()
@@ -394,7 +628,7 @@ class HLS:
                     is_original_lang=bool(language and is_close_match(track_lang, [language])),
                     descriptor=Audio.Descriptor.HLS,
                     drm=session_drm if media.type == "AUDIO" else None,
-                    data={"hls": {"media": media}},
+                    data={"hls": {"media": media, "heaac": heaac}},
                     **(
                         dict(
                             bitrate=0,  # EXT-X-MEDIA has no BANDWIDTH attribute
@@ -435,6 +669,21 @@ class HLS:
 
         if skipped and not tracks:
             raise ValueError(f"No HLS variant has a supported codec: {skipped} skipped")
+
+        if cut_preroll:
+            preroll = HLS.preroll_segment_filter(self.manifest)
+            if preroll is not None:
+                for track in (*tracks.videos, *tracks.audio):
+                    existing = track.OnSegmentFilter
+                    track.OnSegmentFilter = (
+                        (lambda s, e=existing, p=preroll: bool(e(s)) or bool(p(s))) if existing else preroll
+                    )
+                log_event(
+                    "manifest_hls_preroll_cut",
+                    level="INFO",
+                    message="Cutting the EXT-X-SESSION-DATA pre-roll segment(s) from the HLS A/V tracks",
+                    context={"videos": len(tracks.videos), "audio": len(tracks.audio)},
+                )
 
         if self.url:
             tracks.manifest_url = self.url
@@ -688,6 +937,9 @@ class HLS:
         init_section = wanted_segments[0].init_section if use_segment_decrypt or use_rolling_merge else None
         if init_section:
             init_content = HLS.fetch_init_section(session, init_section)
+            if track.data.get("hls", {}).get("heaac"):
+                # the init declares plain AAC-LC; signal the HE-AAC the renditions actually carry
+                init_content = patch_heaac_asc(init_content)
             map_data = (init_section, init_content)
             use_segment_decrypt = use_segment_decrypt and can_use(session_drm, config.decryption, init_content)
 
@@ -773,6 +1025,8 @@ class HLS:
                 },
             )
             complete_track(track, ctx, session_drm, decrypt=not segment_decrypter)
+            if isinstance(track, Audio) and track.data.get("hls", {}).get("heaac"):
+                fix_heaac_audio_timestamps(track.path)
             return
 
         progress(total=total_segments, completed=0, downloaded="Merging")
@@ -933,7 +1187,9 @@ class HLS:
             files = [
                 file
                 for file in sorted(segment_save_dir.iterdir())
-                if int(file.stem.replace("_decrypted", "").split("-")[-1]) <= last_segment_i
+                if (
+                    idx := file.stem.replace("_decrypted", "").split("-")[-1].split(".")[0]
+                ).isdigit() and int(idx) <= last_segment_i
             ]
             if files:
                 to_dir = segment_save_dir.parent
@@ -1065,6 +1321,8 @@ class HLS:
         if session_drm:
             track.drm = None
         complete_track(track, ctx, None)
+        if isinstance(track, Audio) and track.data.get("hls", {}).get("heaac"):
+            fix_heaac_audio_timestamps(track.path)
 
     @staticmethod
     def discontinuity_starts(wanted_segments: list[Any]) -> list[float]:
@@ -1239,6 +1497,37 @@ class HLS:
                     keys.append(key)
 
         return keys
+
+    @staticmethod
+    def preroll_segment_filter(manifest: M3U8) -> Callable[[Any], bool] | None:
+        """An ``OnSegmentFilter`` that drops the pre-roll segment(s) the master registers in ``EXT-X-SESSION-DATA``.
+
+        Reads the ``com.apple.hls.pre-roll.*`` session-data (``adam-id``, ``start``, ``duration``). A segment
+        belongs to the pre-roll when its URI carries the pre-roll's ``adam-id``, so the cut is driven by the
+        manifest rather than a guessed trim time, and the very same rule applies to every A/V track (no separate
+        audio/video trimming). Returns ``None`` when the manifest declares no pre-roll, leaving the caller's
+        segment selection untouched.
+        """
+        adam_ids: list[str] = []
+        for data in getattr(manifest, "session_data", []) or []:
+            data_id = str(getattr(data, "data_id", "") or "")
+            if "pre-roll" not in data_id or not data_id.endswith("adam-id"):
+                continue
+            value = str(getattr(data, "value", "") or "").strip()
+            if value and value not in adam_ids:
+                adam_ids.append(value)
+        if not adam_ids:
+            return None
+
+        def drop_preroll(segment: Any) -> bool:
+            uri = str(getattr(segment, "uri", "") or "")
+            try:
+                uri += str(getattr(segment, "absolute_uri", "") or "")
+            except ValueError:
+                pass  # an m3u8 Segment with no base_uri has no absolute_uri; the raw uri still carries the id
+            return any(adam_id in uri for adam_id in adam_ids)
+
+        return drop_preroll
 
     @staticmethod
     def filter_keys_for_cdm(

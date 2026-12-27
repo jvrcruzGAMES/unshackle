@@ -1,0 +1,13 @@
+{
+  "id": "tmdb-tv-95339",
+  "title": "A História do Imagineering",
+  "description": "Explore o passado, presente e futuro da Walt Disney Imagineering com a notável cineasta, Leslie Iwerks. Iwerks vem de uma família com profunda história da Disney - seu avô era um dos primeiros animadores da Disney e seu pai era um ex-Imagineer - e seu trabalho anterior inclui perfis da Pixar Animation Studios e da casa de efeitos visuais Industrial Light & Magic.",
+  "manifest_path": "series/tmdb-tv-95339",
+  "max_resolution": 1080,
+  "category": "Séries",
+  "year": 2019,
+  "source": "upload",
+  "kind": "series",
+  "tmdb_id": 95339,
+  "plan_ids": ["base"]
+}

@@ -32,6 +32,7 @@ from rich.table import Table
 from unshackle.core import binaries, login, plugins, process_exit
 from unshackle.core.cdm.choice import choose_cdm, quality_key, reported_client, service_clients
 from unshackle.core.cdm.detect import cdm_label, cdm_system, cdm_type_stub, is_remote_cdm
+from unshackle.core.cdm.device_type import derive_device_type
 from unshackle.core.cdm.loader import default_device
 from unshackle.core.config import (
     cdm_entry_names_device,
@@ -407,7 +408,8 @@ def take_unmuxable_audio(tracks: Tracks) -> list[Audio]:
 def cdm_summary(cdm: Any) -> dict[str, Any]:
     """The loaded CDM's DRM system, whether it is remote, its device and any security level, for the load log.
 
-    A plugin CDM gives its ``device_name``, else the plugin label.
+    A plugin CDM gives its ``device_name``, else the plugin label. A Widevine CDM also carries the
+    ``device_type`` derived from its own attributes (``android`` or ``chrome``).
     """
     system = cdm_system(cdm)
     drm_type = cdm_label(cdm)
@@ -423,6 +425,8 @@ def cdm_summary(cdm: Any) -> dict[str, Any]:
     summary = {"drm_type": drm_type, "remote": remote, "device": device}
     if hasattr(cdm, "security_level"):
         summary["security_level"] = cdm.security_level
+    if system == "widevine":
+        summary["device_type"] = derive_device_type(cdm)
     return summary
 
 
@@ -3223,7 +3227,11 @@ class dl:
         level = cdm_info.get("security_level")
         tier = f" (L{level})" if isinstance(level, int) else f" ({level})" if level else ""
         picked = f" for service client {client}" if client else ""
-        self.log.info(f"Loaded {cdm_info['drm_type']}{where} CDM{picked}: {cdm_info['device']}{tier}")
+        device_type = cdm_info.get("device_type")
+        device_type_note = f" [{device_type}]" if device_type else ""
+        self.log.info(
+            f"Loaded {cdm_info['drm_type']}{where} CDM{picked}: {cdm_info['device']}{tier}{device_type_note}"
+        )
         log_event("load_cdm", level="INFO", service=self.service, context={"cdm": cdm_info, "cdm_client": client})
 
     def cdm_from_service_entry(self) -> bool:
@@ -3250,6 +3258,13 @@ class dl:
         # A per-request override (set by the REST API per job) takes precedence over the
         # global config, so a job can select a specific CDM device without mutating shared state.
         cdm_name = resolve_cdm_name(config.cdm, service, getattr(self, "cdm_override", None))
+        # A plain-name override pins one device; when the caller asks for a specific DRM system
+        # (cdm_for), fall back to the service entry so the per-system device still resolves.
+        if drm and isinstance(cdm_name, str):
+            from unshackle.core.cdm.loader import device_system
+
+            if device_system(cdm_name) not in (None, drm):
+                cdm_name = resolve_cdm_name(config.cdm, service, None)
         if not cdm_name:
             return None
 
