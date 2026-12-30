@@ -230,6 +230,25 @@ def test_aria2_forwards_headers_and_cookies(server, tmp_path):
     assert seen["user-agent"]
 
 
+def test_aria2_speed_limit_flag(server, tmp_path, monkeypatch):
+    """A set speed limit reaches aria2c as --max-overall-download-limit, in bytes per second."""
+    # the package re-exports a function named `requests`, so resolve the submodule by import
+    requests_dl = importlib.import_module("unshackle.core.downloaders.requests")
+
+    captured: list[list[str]] = []
+    real_popen = dl.subprocess.Popen
+
+    def recording_popen(cmd, *args, **kwargs):
+        captured.append(list(cmd))
+        return real_popen(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(dl.subprocess, "Popen", recording_popen)
+    monkeypatch.setattr(requests_dl, "speed_limiter", requests_dl.TokenBucket(5_000_000))
+    list(dl.aria2(urls=urls(server, 0), output_dir=tmp_path, filename="{i}.bin"))
+
+    assert any("--max-overall-download-limit=5000000" in cmd for cmd in captured)
+
+
 def test_aria2_single_url_and_str_urls(server, tmp_path):
     """A bare string url and a single dict url download like the requests downloader accepts."""
     port = server.server_address[1]

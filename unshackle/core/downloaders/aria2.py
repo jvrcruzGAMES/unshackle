@@ -25,6 +25,7 @@ from typing import Any
 
 from unshackle.core import binaries
 from unshackle.core.constants import DOWNLOAD_CANCELLED, DownloadCancelled
+from unshackle.core.downloaders import requests as requests_dl
 from unshackle.core.downloaders.requests import default_max_workers, format_speed, requests
 from unshackle.core.utilities import get_extension
 from unshackle.core.utils.subprocess import log_tool_run
@@ -243,6 +244,15 @@ def aria2(
     ]
     if proxy:
         cmd.append(f"--all-proxy={proxy}")
+
+    # The speed limit the run set (the --speed-limit flag, or the dl: speed_limit config key the
+    # flag defaults to) caps the whole batch: aria2c's overall limit takes the same bytes/sec the
+    # requests engine's TokenBucket enforces, so both engines obey one configured value. aria2c's
+    # K/M/G suffixes are binary, so pass the parsed decimal rate as plain bytes to keep the units
+    # identical to the requests engine.
+    limiter = requests_dl.speed_limiter
+    if limiter is not None:
+        cmd.append(f"--max-overall-download-limit={int(limiter.rate)}")
 
     started = time.monotonic()
     proc = subprocess.Popen(  # nosec B603
